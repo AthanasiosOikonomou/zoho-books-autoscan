@@ -165,6 +165,10 @@ function matchLines({ extraction, po, items = new Map(), vendorRule = { rule: 'Z
     carriageBelowPoOk: config.carriageBelowPoOk ?? true, // carriage at or below the PO is accepted under every vendor rule
     surchargeInPrice: config.surchargeInPrice ?? true, // a product surcharge is part of the product price, not carriage
     valueFallback: config.lineValueFallback ?? true, // PO lines without a supplier code may be matched by value
+    // wider value matching: anywhere inside the price rule (not only to the penny), also lines whose item has a supplier
+    // code the invoice line does not carry (colour/variant codes), and a single product line on both sides needs no
+    // shared word in the descriptions
+    valueFallbackWide: config.lineValueFallbackWide ?? true,
     packRoundingPerItem: Number(config.packRoundingPerItem ?? 0.005), // pack ↔ each: price per item rounded to the penny
     kitRule: config.kitRule ?? true, // a kit invoiced as its separate parts is billed as the kit line of the PO
   };
@@ -187,10 +191,15 @@ function matchLines({ extraction, po, items = new Map(), vendorRule = { rule: 'Z
   // ---- product lines
   // A row printed at 0.00 (a courier name, a delivery instruction: 1 × 0.00) bills nothing: it is noted, never matched.
   const isZeroValue = (l) => l.line_total !== null && l.line_total !== undefined && Number(l.line_total) === 0 && !(Number(l.unit_price) > 0);
+  // A row with a quantity but no price and no line total at all is a component listed under its priced product
+  // ("Comp A for 25kg", "Komp B") — nothing is charged on it. It is noted, never matched; if the reader missed a price
+  // instead, the invoice total no longer adds up and the totals guard sends the document to review.
+  const isUnpriced = (l) => (l.line_total === null || l.line_total === undefined || l.line_total === '') && (l.unit_price === null || l.unit_price === undefined || l.unit_price === '');
   const invLines = [];
   for (const l of extraction.line_items || []) {
     if (!(Number(l.quantity) > 0 || Number(l.line_total) > 0)) continue;
     if (isZeroValue(l)) { notes.push(`"${l.mpn || l.description}": zero-value row ignored`); continue; }
+    if (isUnpriced(l)) { notes.push(`"${l.mpn || l.description}": row without a price (a component of a priced line) ignored`); continue; }
     invLines.push(l);
   }
 
@@ -233,26 +242,40 @@ function matchLines({ extraction, po, items = new Map(), vendorRule = { rule: 'Z
     }
   }
 
-  // 3) by value, for what no code matched — only against open PO lines whose item has no supplier-side code (a line
-  //    that has one is matched by it or not at all), only when it is the one line that fits and no other invoice line
-  //    could take it, and only when the descriptions share a word.
+  // 3) by value, for what no code matched — only when it is the one open PO line that fits and no other invoice line
+  //    could take it, and only when the descriptions share a word. Narrow (LINE_VALUE_FALLBACK_WIDE=false): only lines
+  //    whose item has no supplier-side code, and the same unit price to the penny. Wide (default): the price may sit
+  //    anywhere inside the line price rule; a line whose item has a supplier code may be taken too when the invoice line
+  //    carries no code or another one (a supplier's colour/variant code — the note names both); and when the invoice
+  //    has a single product line and the PO a single open product line, no shared word is needed.
+  const supplierSide = (k) => k.keys.find((x) => x.source === 'supplier_reference' || x.source === 'mpn') || null;
   const unmatched = priced.filter((p) => !p.hit);
   if (cfg.valueFallback && unmatched.length) {
     const taken = new Set(priced.filter((p) => p.hit).map((p) => p.hit.line_item_id));
-    const pool = keyed.filter((k) => !taken.has(k.line.line_item_id) && remainingQty(k.line) > 0 && !k.keys.some((x) => x.source === 'supplier_reference' || x.source === 'mpn'));
-    const fits = (p, k) => {
+    const pool = keyed.filter((k) => !taken.has(k.line.line_item_id) && remainingQty(k.line) > 0 && (cfg.valueFallbackWide || !supplierSide(k)));
+    // exact: the same unit price to the penny (or the same money as a whole pack); band: inside the line price rule
+    const fits = (p, k, band) => {
       const poRate = Number(k.line.rate); const available = remainingQty(k.line);
       if (!(p.qty > 0) || !(poRate > 0)) return false;
-      if (Number.isFinite(p.rate) && Math.abs(p.rate - poRate) <= cfg.priceAbs + 1e-9 && p.qty <= available + 1e-9) return true;
+      if (Number.isFinite(p.rate) && p.qty <= available + 1e-9) {
+        if (Math.abs(p.rate - poRate) <= cfg.priceAbs + 1e-9) return true;
+        if (band) { const d = round2(p.rate - poRate); const b = priceBand(poRate, cfg); if (d <= b.up + 1e-9 && -d <= b.down + 1e-9) return true; }
+      }
       return !!packUnits({ qty: p.qty, lineTotal: p.lineTotal, poRate, available, priceAbs: cfg.priceAbs, roundingPerItem: cfg.packRoundingPerItem });
     };
-    for (const p of unmatched) p.candidates = pool.filter((k) => fits(p, k)).map((k) => k.line);
+    const singlePair = cfg.valueFallbackWide && priced.length === 1 && productPo.filter((l) => remainingQty(l) > 0).length === 1;
+    // an exact fit always wins; the price band is only looked at when no line fits exactly
+    for (const p of unmatched) {
+      p.candidates = pool.filter((k) => fits(p, k, false)).map((k) => k.line);
+      if (!p.candidates.length && cfg.valueFallbackWide) p.candidates = pool.filter((k) => fits(p, k, true)).map((k) => k.line);
+    }
     for (const p of unmatched) {
       if (p.candidates.length !== 1) continue;
       const line = p.candidates[0];
       if (unmatched.some((o) => o !== p && o.candidates.includes(line))) { p.contested = true; continue; }
-      if (!shareWord(p.inv.description, `${line.name || ''} ${line.description || ''}`)) { p.noWord = line; continue; }
-      p.hit = line; p.via = 'value';
+      const word = shareWord(p.inv.description, `${line.name || ''} ${line.description || ''}`);
+      if (!word && !singlePair) { p.noWord = line; continue; }
+      p.hit = line; p.via = 'value'; p.single = !word;
     }
   }
 
@@ -325,8 +348,15 @@ function matchLines({ extraction, po, items = new Map(), vendorRule = { rule: 'Z
       notes.push(`${label}: invoiced as ${p.parts.length} separate parts (${p.parts.join(', ')}) totalling ${lineTotal.toFixed(2)} — billed as the kit, ${qty} × ${price(rate)}`);
     }
     if (p.via === 'value') {
-      notes.push(`${label}: no ${cfg.supplierRefLabel} / MPN on PO line "${hit.name}" — matched by value (${qty} × ${Number.isFinite(rate) ? rate.toFixed(2) : '?'})${inv.mpn ? `; add ${cfg.supplierRefLabel} ${inv.mpn} to the item` : ''}`);
-      valueMatches.push({ code: inv.mpn || null, po_line: hit.line_item_id, item_id: hit.item_id || null, name: hit.name });
+      const own = supplierSide(keyed.find((k) => k.line === hit) || { keys: [] });
+      const how = `matched by value (${qty} × ${Number.isFinite(rate) ? rate.toFixed(2) : '?'})${p.single ? ', the only product line on the invoice and on the PO' : ''}`;
+      if (own) {
+        const ownName = own.source === 'mpn' ? 'MPN' : cfg.supplierRefLabel;
+        notes.push(`${label}: ${inv.mpn ? `supplier code ${inv.mpn} is not the item's ${ownName} ${own.raw}` : `no supplier code on the invoice line (item's ${ownName} ${own.raw})`} — PO line "${hit.name}" ${how}`);
+      } else {
+        notes.push(`${label}: no ${cfg.supplierRefLabel} / MPN on PO line "${hit.name}" — ${how}${inv.mpn ? `; add ${cfg.supplierRefLabel} ${inv.mpn} to the item` : ''}`);
+      }
+      valueMatches.push({ code: inv.mpn || null, po_line: hit.line_item_id, item_id: hit.item_id || null, name: hit.name, ...(own ? { item_code: own.raw } : {}) });
     }
     // Pack ↔ each: same code, but the supplier counts single units where the PO line is a pack (or the reverse).
     const pack = p.via === 'kit' ? null : packUnits({ qty, lineTotal, poRate, available: round2(remaining - prev), priceAbs: cfg.priceAbs, roundingPerItem: cfg.packRoundingPerItem });

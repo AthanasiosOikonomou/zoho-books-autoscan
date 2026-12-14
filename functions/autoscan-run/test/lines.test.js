@@ -239,10 +239,11 @@ test('value fallback: an item without a supplier code is matched by value only w
   assert.match(un(inv([line({ quantity: 30 })], 15)).reason.text, /SN1200WH.*is not on the PO/, 'more than is open on the line');
   assert.match(un(inv([line({ d: 'Drain cover' })], 15)).reason.text, /fits by value but the descriptions share no word/);
   assert.equal(un(inv([line()], 15), po, { LINE_VALUE_FALLBACK: 'false' }).reason.code, 'LINE_UNMATCHED');
-  // a PO line whose item HAS a supplier code is matched by that code or not at all
+  // narrow rule (LINE_VALUE_FALLBACK_WIDE=false): a PO line whose item HAS a supplier code is matched by that code or not at all
+  const NARROW = { LINE_VALUE_FALLBACK_WIDE: 'false' };
   const coded = { line_items: [poLine('n', 'OTHER-CODE', 22, 5.8, { name: 'Anti-Slip GRP Stair Nosing: White' })] };
-  assert.equal(un(inv([line()]), coded).reason.code, 'LINE_UNMATCHED');
-  const viaMpn = matchLines({ extraction: inv([line()]), po: { line_items: [plain('n', 'Anti-Slip GRP Stair Nosing: White', 22, 5.8)] }, items: new Map([['it-n', { part_number: 'OTHER-CODE', sku: 'INT-n' }]]), vendorRule: ZERO, config: cfg() });
+  assert.equal(un(inv([line()]), coded, NARROW).reason.code, 'LINE_UNMATCHED');
+  const viaMpn = matchLines({ extraction: inv([line()]), po: { line_items: [plain('n', 'Anti-Slip GRP Stair Nosing: White', 22, 5.8)] }, items: new Map([['it-n', { part_number: 'OTHER-CODE', sku: 'INT-n' }]]), vendorRule: ZERO, config: cfg(NARROW) });
   assert.equal(viaMpn.reason.code, 'LINE_UNMATCHED', 'an item MPN that differs also blocks the value match');
   // the same product in two colours at the same price: two lines fit → review
   const twins = { line_items: [plain('w', 'Stair Nosing White', 2, 31.4), plain('b', 'Stair Nosing Black', 2, 31.4)] };
@@ -328,4 +329,66 @@ test('kit: invoice lines that match nothing else and make up the open kit line a
   // one of two kits already billed: the parts of one kit close the line
   const second = run(inv(parts(1)), { line_items: [kitLine({ quantity_billed: 1 })] });
   assert.equal(second.ok, true, JSON.stringify(second.problems)); assert.deepEqual(second.quantities, { k: 1 }); assert.equal(second.rates.k, 65.14);
+});
+
+// ---- wider value matching (LINE_VALUE_FALLBACK_WIDE): price inside the rule, colour/variant codes, a single line on both sides
+test('wide value fallback: price inside the price rule, an item with a different or no supplier code, a single product line without a shared word; ambiguity still goes to review', () => {
+  const NARROW = { LINE_VALUE_FALLBACK_WIDE: 'false' };
+  const plain = (id, name, qty, rate, extra = {}) => poLine(id, null, qty, rate, { name, sku: `INT-${id}`, ...extra });
+  const run = (extraction, po, over = {}, rule = ZERO) => matchLines({ extraction, po, vendorRule: rule, config: cfg(over) });
+
+  // colour code on the invoice, no code on the item, a few pence below the PO price (per-litre price, priced from the line total)
+  const po1 = { line_items: [plain('k', 'Alkyd Gloss Finish: 20L, Gloss, (COLOUR)', 4, 306.73), carriage(75)] };
+  const x1 = { line_items: [{ mpn: 'GF255-RAL9010-20L', description: 'ALKYD GLOSS FINISH PURE WHITE RAL 9010 20 LITRES', quantity: 4, unit_price: 15.33, line_total: 1226.4 }], charges: [{ description: 'FREIGHT CHARGE', amount: 75 }], totals: { net: 1301.4, vat: 260.28, carriage: 75, gross: 1561.68 } };
+  const a = run(x1, po1, {}, FIXED5);
+  assert.equal(a.ok, true, JSON.stringify(a.problems)); assert.deepEqual(a.quantities, { k: 4 }); assert.equal(a.rates.k, 306.6); assert.equal(a.expected.gross, 1561.68);
+  assert.match(a.notes.join(' '), /matched by value \(4 × 306\.60\)/); assert.match(a.notes.join(' '), /billed at the invoice price/);
+  assert.equal(run(x1, po1, NARROW, FIXED5).reason.code, 'LINE_UNMATCHED', 'narrow: not the same price to the penny');
+
+  // the item has a Supplier Reference, the invoice line prints none (price after a line discount)
+  const po2 = { line_items: [poLine('h', 'HC-381-BLUE', 1, 53.65, { name: 'Hammered Finish: 5L, Blue, Hammered' }), carriage(10)] };
+  const x2 = { line_items: [{ mpn: null, description: 'HAMMERED FINISH BLUE 5lt', quantity: 1, unit_price: 71.53, line_total: 53.65 }], charges: [{ description: 'Carriage', amount: 10 }], totals: { net: 63.65, vat: 12.73, carriage: 10, gross: 76.38 } };
+  const b = run(x2, po2);
+  assert.equal(b.ok, true, JSON.stringify(b.problems)); assert.deepEqual(b.quantities, { h: 1 });
+  assert.match(b.notes.join(' '), /no supplier code on the invoice line \(item's Supplier Reference HC-381-BLUE\) — PO line "Hammered Finish: 5L, Blue, Hammered" matched by value/);
+  assert.equal(b.valueMatches[0].item_code, 'HC-381-BLUE');
+  assert.equal(run(x2, po2, NARROW).reason.code, 'LINE_UNMATCHED');
+
+  // a colour/tint code that is not the item's Supplier Reference, no shared word, the only product line on both sides,
+  // an order surcharge folded into the price, part of the quantity (4 of 5)
+  const po3 = { line_items: [poLine('t', 'TC-2100-04', 5, 67.03, { name: 'Topcoat Custom Colour Aerosols: 400ml (Pack of 9)' }), { ...carriage(0.01), name: 'Shipping' }] };
+  const x3 = { line_items: [{ mpn: 'TB2107TN', description: '**tint** RAL 5005', quantity: 4, unit_price: 65.06, line_total: 260.24 }, { mpn: 'TB2107.1', description: 'TINT BASE TRANSPARENT 1LTR', quantity: 4, unit_price: 0, line_total: 0 }], charges: [{ description: 'Order Surcharge', amount: 7.81 }], totals: { net: 268.05, vat: 53.61, carriage: 7.81, gross: 321.66 } };
+  const c = run(x3, po3);
+  assert.equal(c.ok, true, JSON.stringify(c.problems)); assert.deepEqual(c.quantities, { t: 4 }); assert.equal(c.partial, true); assert.equal(c.expected.gross, 321.66);
+  assert.match(c.notes.join(' '), /supplier code TB2107TN is not the item's Supplier Reference TC-2100-04 — PO line ".*" matched by value \(4 × 67\.01\), the only product line on the invoice and on the PO/);
+  // the same invoice line against a PO with a second open product line needs the shared word → review
+  const po3b = { line_items: [...po3.line_items, plain('o', 'Primer Grey 1L', 2, 12)] };
+  assert.match(run(x3, po3b).reason.text, /fits by value but the descriptions share no word/);
+
+  // still outside the price rule (−13%) → not matched; two candidates inside the rule → review
+  const po4 = { line_items: [plain('f', 'Flame Retardant Topcoat: 2.5L, Eggshell', 1, 47.15)] };
+  assert.equal(run({ line_items: [{ mpn: 'EGG25', description: 'FLAME RETARDANT EGGSHELL 2.5LTR', quantity: 1, unit_price: 41, line_total: 41 }], totals: { gross: 49.2 } }, po4).reason.code, 'LINE_UNMATCHED');
+  const twins = { line_items: [plain('w', 'Stair Nosing White', 2, 31.4), plain('b', 'Stair Nosing Black', 2, 30.9)] };
+  assert.match(run(inv([{ mpn: 'SN-X', d: 'Stair Nosing', quantity: 2, unit_price: 30.5 }]), twins).reason.text, /fits more than one line/);
+  // an exact fit wins over a line that only fits inside the band (46.00 is Thermocoat, not the 47.15 topcoat at −2.4%)
+  const pair = { line_items: [plain('c', 'Thermocoat WI Ultimate: 2.5KG', 1, 46), plain('f', 'Flame Retardant Topcoat: 2.5L', 1, 47.15)] };
+  const ex = run(inv([{ mpn: 'TW25', d: 'THERMOCOAT WI 2.5KG', quantity: 1, unit_price: 46 }, { mpn: 'FR25', d: 'FLAME RETARDANT TOPCOAT 2.5L', quantity: 1, unit_price: 46.5 }]), pair);
+  assert.equal(ex.ok, true, JSON.stringify(ex.problems)); assert.deepEqual(ex.quantities, { c: 1, f: 1 });
+});
+
+test('rows without a price (components listed under a priced line) are ignored and noted; a priced line that was not read trips the totals guard', () => {
+  const plain = (id, name, qty, rate) => poLine(id, null, qty, rate, { name, sku: `INT-${id}` });
+  const po = { line_items: [plain('m', 'Epoxy MT 100: 25KG, Clear', 2, 246), plain('a', 'Add 250: 0.25kg', 6, 15), carriage(47)] };
+  const lines = [
+    { mpn: '0000093026', description: 'EPOXY MT 100 NEW', quantity: 2, unit_price: 246, line_total: 492 },
+    { mpn: '0020093019', description: 'EPOXY MT 100 NEW KOMP A', quantity: 2, unit_price: null, line_total: null },
+    { mpn: '0021093006', description: 'EPOXY MT 100 NEW KOMP B', quantity: 2, unit_price: null, line_total: null },
+    { mpn: '0000627183', description: 'ADD 250 0,25 KG', quantity: 6, unit_price: 15, line_total: 90 },
+  ];
+  const r = matchLines({ extraction: { line_items: lines, charges: [{ description: 'Freight costs', amount: 47 }], totals: { net: 629, vat: 125.8, carriage: 47, gross: 754.8 } }, po, vendorRule: ZERO, config: cfg() });
+  assert.equal(r.ok, true, JSON.stringify(r.problems)); assert.deepEqual(r.quantities, { m: 2, a: 6 });
+  assert.match(r.notes.join(' '), /"0020093019": row without a price \(a component of a priced line\) ignored/);
+  // the reader missed the price of a real line: the invoice total no longer adds up → review
+  const missed = matchLines({ extraction: { line_items: lines, charges: [{ description: 'Freight costs', amount: 47 }], totals: { net: 729, vat: 145.8, carriage: 47, gross: 874.8 } }, po, vendorRule: ZERO, config: cfg() });
+  assert.equal(missed.reason.code, 'TOTAL_MISMATCH');
 });

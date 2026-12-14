@@ -36,7 +36,7 @@ A document's **status** says where it stands; an exception also carries a **reas
 
 ### Reason codes
 
-Every open document is re-evaluated every `RETRY_AFTER_HOURS` (6) up to `MAX_ATTEMPTS` (28) using the stored reading, so the "fix" column is all that is needed — nobody has to re-trigger anything. Service errors are retried on the next run. After a deploy, every open document is re-checked once on the next run (`RECHECK_HELD_BEFORE`), so a code or rule change does not wait for the 6-hour window.
+Every open document is re-evaluated every `RETRY_AFTER_HOURS` (6) up to `MAX_ATTEMPTS` (28) using the stored reading, so the "fix" column is all that is needed — nobody has to re-trigger anything. With the cron limited to business hours, 28 attempts last about nine days; after that a held document is only looked at again by the one-shot re-check that follows a deploy (`RECHECK_HELD_BEFORE`), so anything still open past that point is billed by hand. Service errors are retried on the next run. After a deploy, every open document is re-checked once on the next run (`RECHECK_HELD_BEFORE`), so a code or rule change does not wait for the 6-hour window.
 
 | Reason | Meaning | Fix |
 |---|---|---|

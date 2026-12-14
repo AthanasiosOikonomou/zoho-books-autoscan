@@ -106,7 +106,7 @@ stateDiagram-v2
 
 - `BILLED`, `CREDITED` and `DUPLICATE` are terminal. Everything else is open and appears under "needs attention" in the daily digest.
 - **Retry windows.** Open documents are re-evaluated every `RETRY_AFTER_HOURS` (6) less `RETRY_SLACK_MINUTES` (5), up to `MAX_ATTEMPTS` (28) — one week. The slack exists because a run starts a few seconds after its cron slot: without it a document checked at 13:30:03 is two seconds short of six hours at 19:30:01 and, with a cron that stops in the evening, waits until the next morning. Service errors (`AI_ERROR`, `BOOKS_ERROR`, `ATTACH_FAILED`) are retried on the next run. A `PROCESSING` claim older than `LOCK_STALE_MINUTES` belongs to a run that died and is retried as well.
-- **Re-check after a deploy.** `RECHECK_HELD_BEFORE` is stamped with the deploy time; every open document last checked before it is re-checked on the next run (still capped by `MAX_RETRY_PER_RUN`, oldest first). Once checked it is past the stamp, so the re-check happens once.
+- **Re-check after a deploy.** `RECHECK_HELD_BEFORE` is stamped with the deploy time; every open document last checked before it is re-checked on the next run (still capped by `MAX_RETRY_PER_RUN`, oldest first) — including documents that already used up `MAX_ATTEMPTS`. Once checked it is past the stamp, so the re-check happens once.
 - **`WOULD_BILL` is retry-eligible on purpose**: the first live run after a dry-run period bills what the dry runs matched.
 - A document that leaves the inbox (billed by hand, deleted) simply stops being a candidate; its row remains as history.
 

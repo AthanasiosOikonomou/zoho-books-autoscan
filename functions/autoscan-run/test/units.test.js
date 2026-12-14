@@ -219,6 +219,32 @@ test('retry window: transient reasons (AI/Books/attach) are retried on the next 
   assert.deepEqual(ids(await store.listRetryCandidates({ olderThan: at(30 - 12 * 60), transientOlderThan: at(30), maxAttempts: 1, limit: 50 })), []);
 });
 
+test('deploy re-check: held documents that used up their attempts are re-checked once after a deploy; the stamp is usable only when not after the run start', async () => {
+  const { recheckStamp } = require('../src/pipeline/run');
+  const store = new JsonFileStore();
+  const t0 = new Date('2026-12-06T13:00:00Z');
+  await store.upsert({ document_id: 'spent', file_name: 's.pdf', status: 'EXCEPTION', reason_code: 'LINE_UNMATCHED', attempts: 28, last_attempt: t0.toISOString(), first_seen: t0.toISOString() });
+  await store.upsert({ document_id: 'dup', file_name: 'd.pdf', status: 'DUPLICATE', reason_code: 'DUPLICATE', attempts: 28, last_attempt: t0.toISOString(), first_seen: t0.toISOString() });
+  const now = new Date('2026-12-14T09:00:00Z');
+  const base = { olderThan: new Date(now - 6 * 3600000), transientOlderThan: now, maxAttempts: 28, limit: 50 };
+  assert.deepEqual((await store.listRetryCandidates(base)).map((r) => r.document_id), [], 'attempts used up: no normal retry');
+  const deploy = new Date('2026-12-14T08:30:00Z');
+  assert.deepEqual((await store.listRetryCandidates({ ...base, recheckBefore: deploy })).map((r) => r.document_id), ['spent'], 'deploy re-check takes it once; a duplicate never');
+  await store.upsert({ document_id: 'spent', attempts: 29, last_attempt: new Date('2026-12-14T09:00:05Z').toISOString() });
+  assert.deepEqual((await store.listRetryCandidates({ ...base, olderThan: new Date('2026-12-14T09:30:00Z'), recheckBefore: deploy })).map((r) => r.document_id), [], 'checked after the stamp: not again');
+  assert.equal(recheckStamp(now, { recheckHeldBefore: deploy.toISOString() }).getTime(), deploy.getTime());
+  assert.equal(recheckStamp(now, { recheckHeldBefore: '2026-12-15T00:00:00Z' }), null, 'future stamp ignored');
+  assert.equal(recheckStamp(now, { recheckHeldBefore: 'soon' }), null); assert.equal(recheckStamp(now, { recheckHeldBefore: null }), null);
+  // Catalyst: the re-check clause sits outside the attempts cap
+  let sql = '';
+  const cs = new CatalystStore({ app: { datastore: () => ({}), zcql: () => ({}) }, logger: { info() {}, warn() {}, error() {}, debug() {} } });
+  cs._query = async (q) => { sql = q; return []; };
+  await cs.listRetryCandidates({ ...base, recheckBefore: deploy });
+  assert.match(sql, /WHERE \(attempts < 28 AND .*\) OR \(\(status = 'EXCEPTION'.*\) AND last_attempt <= '2026-12-14 \d\d:30:00'\) ORDER BY/);
+  await cs.listRetryCandidates(base);
+  assert.doesNotMatch(sql, /\) OR \(\(status = 'EXCEPTION'.*ORDER BY/, 'no stamp, no re-check clause');
+});
+
 test('retry window: a PROCESSING claim older than the lock window (dead run) is retried; a fresh one is not', async () => {
   const store = new JsonFileStore();
   const t0 = new Date('2026-11-04T10:00:00Z');

@@ -97,6 +97,16 @@ The supplier's code always comes first. Only when an invoice line matches no cod
 
 The report names the code to add to the item so the next invoice matches properly. Two candidates — the same product in two colours at one price — go to review as `LINE_UNMATCHED`. A description alone is never accepted as a key for money; a unique value is.
 
+**Wider value match** `LINE_VALUE_FALLBACK_WIDE` [true] relaxes three of those conditions, keeping the uniqueness checks:
+
+- the price may sit anywhere inside the line price rule (up to 5 % below, a penny above); a line that fits to the penny always wins over one that only fits inside the band;
+- a PO line whose item **has** a *Supplier Reference* / MPN may be taken when the invoice line prints no code or a different one — suppliers that print one code per colour or tint against a single base item. The note names both codes;
+- when the invoice has a single product line and the PO a single open product line, no shared word is needed.
+
+Price, quantity, carriage and the invoice total are then checked as for any other line.
+
+Rows that carry a quantity but **no price and no line total** — the components a supplier lists under a priced product ("Comp A", "Komp B") — are noted and ignored, like rows printed at 0.00. If the reader missed a real price instead, the invoice total no longer adds up and the document goes to review as `TOTAL_MISMATCH`.
+
 ## 9. Partial deliveries
 
 Suppliers ship and invoice an order in parts. Each supplier invoice becomes its own bill linked to the same PO, for the quantities actually invoiced; Books tracks what is still open per line and moves the PO from partially billed to billed. One PO can therefore carry several bills, and "the PO already has a bill" is never a reason to reject an invoice.

@@ -76,18 +76,21 @@ class JsonFileStore {
     this._save();
     return merged;
   }
-  async listRetryCandidates({ olderThan, transientOlderThan, staleOlderThan, maxAttempts, limit }) {
+  async listRetryCandidates({ olderThan, transientOlderThan, staleOlderThan, maxAttempts, limit, recheckBefore = null }) {
     const cutoff = new Date(olderThan).toISOString();
+    const rCutoff = recheckBefore ? new Date(recheckBefore).toISOString() : null;
     const tCutoff = new Date(transientOlderThan || olderThan).toISOString();
     const sCutoff = staleOlderThan ? new Date(staleOlderThan).toISOString() : null;
     const window = (d) => {
       if (d.status === STATUS.PROCESSING) return sCutoff; // a claim nobody finished (crashed run): retry once it is stale
       return TRANSIENT_REASONS.has(d.reason_code) ? tCutoff : cutoff;
     };
+    // a deploy re-check (recheckBefore) also takes held documents that used up their attempts — once, since the
+    // re-check moves last_attempt past the stamp
+    const rechecked = (d) => rCutoff && RETRYABLE.has(d.status) && (!d.last_attempt || d.last_attempt <= rCutoff);
     return Object.values(this.data.documents)
       .filter((d) => RETRYABLE.has(d.status) || (sCutoff && d.status === STATUS.PROCESSING))
-      .filter((d) => (d.attempts || 0) < maxAttempts)
-      .filter((d) => !d.last_attempt || d.last_attempt <= window(d))
+      .filter((d) => rechecked(d) || ((d.attempts || 0) < maxAttempts && (!d.last_attempt || d.last_attempt <= window(d))))
       .sort((a, b) => String(a.last_attempt).localeCompare(String(b.last_attempt)))
       .slice(0, limit);
   }
@@ -269,14 +272,18 @@ class CatalystStore {
     throw e;
   }
 
-  async listRetryCandidates({ olderThan, transientOlderThan, staleOlderThan, maxAttempts, limit }) {
+  async listRetryCandidates({ olderThan, transientOlderThan, staleOlderThan, maxAttempts, limit, recheckBefore = null }) {
     const cutoff = toZcqlDateTime(olderThan);
     const tCutoff = toZcqlDateTime(transientOlderThan || olderThan);
     const transient = [...TRANSIENT_REASONS].map((c) => `reason_code = '${c}'`).join(' OR ');
     // Rows older than the normal window match the first clause; transient-reason rows also match the second (shorter) one;
     // PROCESSING rows whose claim is older than the lock window belong to a run that died — third clause.
     const stale = staleOlderThan ? ` OR (status = 'PROCESSING' AND last_attempt <= '${toZcqlDateTime(staleOlderThan)}')` : '';
-    const sql = `SELECT ${DOC_READ_COLUMNS.join(', ')} FROM document_state WHERE attempts < ${Number(maxAttempts)} AND (((status = 'EXCEPTION' OR status = 'BILLED_NO_ATTACH' OR status = 'WOULD_BILL' OR status = 'WOULD_CREDIT') AND last_attempt <= '${cutoff}') OR ((${transient}) AND last_attempt <= '${tCutoff}')${stale}) ORDER BY last_attempt ASC LIMIT ${Number(limit)}`;
+    const held = `(status = 'EXCEPTION' OR status = 'BILLED_NO_ATTACH' OR status = 'WOULD_BILL' OR status = 'WOULD_CREDIT')`;
+    // A deploy re-check (recheckBefore) also takes held rows that used up their attempts — once, since the re-check
+    // moves last_attempt past the stamp.
+    const recheck = recheckBefore ? ` OR (${held} AND last_attempt <= '${toZcqlDateTime(recheckBefore)}')` : '';
+    const sql = `SELECT ${DOC_READ_COLUMNS.join(', ')} FROM document_state WHERE (attempts < ${Number(maxAttempts)} AND ((${held} AND last_attempt <= '${cutoff}') OR ((${transient}) AND last_attempt <= '${tCutoff}')${stale}))${recheck} ORDER BY last_attempt ASC LIMIT ${Number(limit)}`;
     const rows = await this._query(sql, 'document_state');
     for (const r of rows) this.rowIds.set(String(r.document_id), String(r.ROWID));
     return rows.map((r) => this._fromRow(r, DOC_DATETIME_FIELDS));

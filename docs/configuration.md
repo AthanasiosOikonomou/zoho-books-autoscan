@@ -63,10 +63,11 @@ Every behaviour that can be tuned is an environment variable, read in one place:
 | `CARRIAGE_BELOW_PO_OK` | `true` | Carriage at or below the PO passes under every vendor rule. `false` applies the vendor rule in both directions. |
 | `SURCHARGE_IN_PRICE` | `true` | Treat product surcharges as part of the product price. `false` counts them as carriage. |
 | `LINE_VALUE_FALLBACK` | `true` | Allow an item without a supplier code to be matched by value when exactly one PO line fits. `false` matches by code only. |
+| `LINE_VALUE_FALLBACK_WIDE` | `true` | Widen the value match: the price may sit anywhere inside the line price rule (an exact fit always wins), an item that has a supplier code may be taken when the invoice line prints no code or a different one (colour / variant codes), and a single product line on the invoice and on the PO needs no shared word. `false` keeps the narrow rule (same price to the penny, items without a code only). |
 | `PACK_ROUNDING_PER_ITEM` | `0.005` | Pack against each: how far the money may differ per single item because the supplier rounds its price per item to the penny (25 × 4.69 = 117.25 is a pack of 25 at 117.29). `0` requires the same money to the penny. |
 | `KIT_RULE` | `true` | Bill invoice lines that match nothing else as the PO's kit line when together they make up what is still open on it. `false` sends them to review as `LINE_UNMATCHED`. |
 
-The five rule switches (`CARRIAGE_BELOW_PO_OK`, `SURCHARGE_IN_PRICE`, `LINE_VALUE_FALLBACK`, `PACK_ROUNDING_PER_ITEM`, `KIT_RULE`) are deployed with the function when set in `.env`; left unset, the deployed function uses the defaults above.
+The six rule switches (`CARRIAGE_BELOW_PO_OK`, `SURCHARGE_IN_PRICE`, `LINE_VALUE_FALLBACK`, `LINE_VALUE_FALLBACK_WIDE`, `PACK_ROUNDING_PER_ITEM`, `KIT_RULE`) are deployed with the function when set in `.env`; left unset, the deployed function uses the defaults above.
 
 ## Run behaviour
 
@@ -81,7 +82,7 @@ The five rule switches (`CARRIAGE_BELOW_PO_OK`, `SURCHARGE_IN_PRICE`, `LINE_VALU
 | `MAX_ATTEMPTS` | `28` | Attempts before a document is left for manual handling. With the default interval this is one week. |
 | `RETRY_TRANSIENT_AFTER_MINUTES` | `0` | Delay before retrying service errors. `0` retries on the next run. |
 | `RETRY_SLACK_MINUTES` | `5` | Minutes taken off `RETRY_AFTER_HOURS`. A run starts a few seconds after its cron slot; without the slack a document checked at 13:30:03 misses the 19:30:01 run and waits for the next slot, or the next morning. |
-| `RECHECK_HELD_BEFORE` | stamped at deploy | ISO date-time. Every open document last checked before it is re-checked once on the next run, whatever `RETRY_AFTER_HOURS` says, so a code or rule change applies at once. `scripts/catalyst-config.js` sets it to the deploy time when `.env` leaves it empty; `off` disables it. A value in the future or not a date is ignored with a warning. |
+| `RECHECK_HELD_BEFORE` | stamped at deploy | ISO date-time. Every open document last checked before it is re-checked once on the next run, whatever `RETRY_AFTER_HOURS` says and even when it has used up `MAX_ATTEMPTS`, so a code or rule change applies at once. `scripts/catalyst-config.js` sets it to the deploy time when `.env` leaves it empty; `off` disables it. A value in the future or not a date is ignored with a warning. |
 | `TIME_BUDGET_RATIO` | `0.7` | Share of the function's maximum execution time after which no further documents are started. |
 | `LOCK_STALE_MINUTES` | `15` | Age after which a `RUNNING` run or a `PROCESSING` claim is considered dead. |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error`. |

@@ -69,6 +69,7 @@ async function runAutoscan(deps) {
       staleOlderThan: new Date(startedAt.getTime() - config.run.lockStaleMinutes * 60000),
       maxAttempts: config.run.maxAttempts,
       limit: config.run.maxRetryPerRun,
+      recheckBefore: recheckStamp(startedAt, config.run),
     })).filter((r) => byId.has(String(r.document_id))); // must still be in the inbox
 
     logger.info('run.scan', { profile: config.profile || 'sandbox', inbox: inbox.length, known: known.size, new: newDocs.length, retry: retryRecords.length, skipped_old: skippedOld, scan_since: config.run.scanSince, recheck_held_before: config.run.recheckHeldBefore, dry_run: config.run.dryRun });
@@ -155,6 +156,13 @@ async function runAutoscan(deps) {
  *     change nobody waits for the normal window. A retried document is checked after the stamp, so it does not repeat.
  *     A stamp in the future or not a date is ignored (it would re-check the same documents on every run).
  */
+/** The deploy re-check stamp when it is usable (a date not after the run start), else null. */
+function recheckStamp(startedAt, run) {
+  if (!run.recheckHeldBefore) return null;
+  const recheck = Date.parse(run.recheckHeldBefore);
+  return Number.isNaN(recheck) || recheck > startedAt.getTime() ? null : new Date(recheck);
+}
+
 function retryCutoff(startedAt, run, logger) {
   const t = startedAt.getTime();
   let cutoff = Math.min(t, t - (run.retryAfterHours || 0) * 3600000 + (run.retrySlackMinutes || 0) * 60000);
@@ -200,4 +208,4 @@ function parseBooksTime(v) {
   return Number.isNaN(t) ? null : t;
 }
 
-module.exports = { runAutoscan, summarise, retryCutoff };
+module.exports = { runAutoscan, summarise, retryCutoff, recheckStamp };

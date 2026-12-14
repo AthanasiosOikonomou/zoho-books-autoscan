@@ -118,6 +118,10 @@ function loadConfig(rawEnv = process.env, { environment } = {}) {
       // An invoice line with no code match may take the ONE open PO line without a supplier code that has the same
       // unit price and enough quantity (descriptions must share a word); anything ambiguous goes to review.
       lineValueFallback: bool(env.LINE_VALUE_FALLBACK, true),
+      // Wider value matching: the price anywhere inside the line price rule (not only to the penny); an item that has a
+      // supplier code may be taken when the invoice line carries no code or a different one (colour/variant codes); a
+      // single product line on the invoice and on the PO needs no shared word. false = the narrow rule above.
+      lineValueFallbackWide: bool(env.LINE_VALUE_FALLBACK_WIDE, true),
       // Pack ↔ each: the supplier's price per item may be rounded to the penny — allowed up to this much per item
       // (0.005 = half a penny: 25 × 4.69 = 117.25 is a pack of 25 at 117.29). 0 = the same money to the penny, as before.
       packRoundingPerItem: num(env.PACK_ROUNDING_PER_ITEM, 0.005),
