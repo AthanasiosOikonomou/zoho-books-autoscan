@@ -11,7 +11,7 @@
     "node": ">=20"
   },
   "scripts": {
-    "test": "node --test test/",
+    "test": "node --test 'test/*.test.js'",
     "run:local": "node ../../scripts/local-run.js",
     "seed": "node ../../scripts/seed-sandbox.js",
     "probe": "node ../../scripts/books-probe.js",
