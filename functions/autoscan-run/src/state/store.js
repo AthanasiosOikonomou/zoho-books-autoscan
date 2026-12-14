@@ -76,7 +76,7 @@ class JsonFileStore {
     this._save();
     return merged;
   }
-  async listRetryCandidates({ olderThan, transientOlderThan, staleOlderThan, maxAttempts, limit, recheckBefore = null }) {
+  async listRetryCandidates({ olderThan, transientOlderThan, staleOlderThan, maxAttempts, limit, recheckBefore = null, includeDuplicates = false }) {
     const cutoff = new Date(olderThan).toISOString();
     const rCutoff = recheckBefore ? new Date(recheckBefore).toISOString() : null;
     const tCutoff = new Date(transientOlderThan || olderThan).toISOString();
@@ -87,9 +87,10 @@ class JsonFileStore {
     };
     // a deploy re-check (recheckBefore) also takes held documents that used up their attempts — once, since the
     // re-check moves last_attempt past the stamp
-    const rechecked = (d) => rCutoff && RETRYABLE.has(d.status) && (!d.last_attempt || d.last_attempt <= rCutoff);
+    const recheckable = (d) => RETRYABLE.has(d.status) || (includeDuplicates && d.status === STATUS.DUPLICATE && d.reason_code === 'DUPLICATE');
+    const rechecked = (d) => rCutoff && recheckable(d) && (!d.last_attempt || d.last_attempt <= rCutoff);
     return Object.values(this.data.documents)
-      .filter((d) => RETRYABLE.has(d.status) || (sCutoff && d.status === STATUS.PROCESSING))
+      .filter((d) => RETRYABLE.has(d.status) || (sCutoff && d.status === STATUS.PROCESSING) || rechecked(d))
       .filter((d) => rechecked(d) || ((d.attempts || 0) < maxAttempts && (!d.last_attempt || d.last_attempt <= window(d))))
       .sort((a, b) => String(a.last_attempt).localeCompare(String(b.last_attempt)))
       .slice(0, limit);
@@ -272,7 +273,7 @@ class CatalystStore {
     throw e;
   }
 
-  async listRetryCandidates({ olderThan, transientOlderThan, staleOlderThan, maxAttempts, limit, recheckBefore = null }) {
+  async listRetryCandidates({ olderThan, transientOlderThan, staleOlderThan, maxAttempts, limit, recheckBefore = null, includeDuplicates = false }) {
     const cutoff = toZcqlDateTime(olderThan);
     const tCutoff = toZcqlDateTime(transientOlderThan || olderThan);
     const transient = [...TRANSIENT_REASONS].map((c) => `reason_code = '${c}'`).join(' OR ');
@@ -282,7 +283,9 @@ class CatalystStore {
     const held = `(status = 'EXCEPTION' OR status = 'BILLED_NO_ATTACH' OR status = 'WOULD_BILL' OR status = 'WOULD_CREDIT')`;
     // A deploy re-check (recheckBefore) also takes held rows that used up their attempts — once, since the re-check
     // moves last_attempt past the stamp.
-    const recheck = recheckBefore ? ` OR (${held} AND last_attempt <= '${toZcqlDateTime(recheckBefore)}')` : '';
+    // …and, when posted duplicates are removed, the duplicates left in the inbox before that existed
+    const rechecked = includeDuplicates ? `(${held} OR (status = 'DUPLICATE' AND reason_code = 'DUPLICATE'))` : held;
+    const recheck = recheckBefore ? ` OR (${rechecked} AND last_attempt <= '${toZcqlDateTime(recheckBefore)}')` : '';
     const sql = `SELECT ${DOC_READ_COLUMNS.join(', ')} FROM document_state WHERE (attempts < ${Number(maxAttempts)} AND ((${held} AND last_attempt <= '${cutoff}') OR ((${transient}) AND last_attempt <= '${tCutoff}')${stale}))${recheck} ORDER BY last_attempt ASC LIMIT ${Number(limit)}`;
     const rows = await this._query(sql, 'document_state');
     for (const r of rows) this.rowIds.set(String(r.document_id), String(r.ROWID));

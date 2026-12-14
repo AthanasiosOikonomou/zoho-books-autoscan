@@ -229,7 +229,8 @@ test('deploy re-check: held documents that used up their attempts are re-checked
   const base = { olderThan: new Date(now - 6 * 3600000), transientOlderThan: now, maxAttempts: 28, limit: 50 };
   assert.deepEqual((await store.listRetryCandidates(base)).map((r) => r.document_id), [], 'attempts used up: no normal retry');
   const deploy = new Date('2026-12-14T08:30:00Z');
-  assert.deepEqual((await store.listRetryCandidates({ ...base, recheckBefore: deploy })).map((r) => r.document_id), ['spent'], 'deploy re-check takes it once; a duplicate never');
+  assert.deepEqual((await store.listRetryCandidates({ ...base, recheckBefore: deploy })).map((r) => r.document_id), ['spent'], 'deploy re-check takes it once; a duplicate only when asked');
+  assert.deepEqual((await store.listRetryCandidates({ ...base, recheckBefore: deploy, includeDuplicates: true })).map((r) => r.document_id).sort(), ['dup', 'spent'], 'with posted-duplicate removal on, duplicates left in the inbox are re-checked once too');
   await store.upsert({ document_id: 'spent', attempts: 29, last_attempt: new Date('2026-12-14T09:00:05Z').toISOString() });
   assert.deepEqual((await store.listRetryCandidates({ ...base, olderThan: new Date('2026-12-14T09:30:00Z'), recheckBefore: deploy })).map((r) => r.document_id), [], 'checked after the stamp: not again');
   assert.equal(recheckStamp(now, { recheckHeldBefore: deploy.toISOString() }).getTime(), deploy.getTime());
@@ -241,6 +242,8 @@ test('deploy re-check: held documents that used up their attempts are re-checked
   cs._query = async (q) => { sql = q; return []; };
   await cs.listRetryCandidates({ ...base, recheckBefore: deploy });
   assert.match(sql, /WHERE \(attempts < 28 AND .*\) OR \(\(status = 'EXCEPTION'.*\) AND last_attempt <= '2026-12-14 \d\d:30:00'\) ORDER BY/);
+  await cs.listRetryCandidates({ ...base, recheckBefore: deploy, includeDuplicates: true });
+  assert.match(sql, /OR \(status = 'DUPLICATE' AND reason_code = 'DUPLICATE'\)\) AND last_attempt <= /);
   await cs.listRetryCandidates(base);
   assert.doesNotMatch(sql, /\) OR \(\(status = 'EXCEPTION'.*ORDER BY/, 'no stamp, no re-check clause');
 });

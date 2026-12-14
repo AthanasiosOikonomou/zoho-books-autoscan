@@ -151,7 +151,27 @@ async function processDocument(ctx, doc, prior) {
       const exact = dupes.find((b) => String(b.bill_number).toLowerCase() === String(extraction.invoice_number).toLowerCase());
       if (exact) {
         result.links.bill = `${config.report.booksAppBase}#/bills/${exact.bill_id}`;
-        return finish(STATUS.DUPLICATE, reason('DUPLICATE', `bill ${exact.bill_number} exists`), { bill_id: exact.bill_id, bill_number: exact.bill_number });
+        const ids = { bill_id: exact.bill_id, bill_number: exact.bill_number };
+        const keep = (text) => finish(STATUS.DUPLICATE, reason('DUPLICATE', text), ids);
+        if (!config.matching.removePostedDuplicates) return keep(`bill ${exact.bill_number} exists`);
+        // Already posted (by hand, or by an earlier run from another copy): when the existing bill carries the same total,
+        // the copy leaves the inbox — attached to that bill first if it has no PDF. A different total stays for review.
+        const existing = await books.getBill(exact.bill_id);
+        const billTotal = Number(existing && existing.total);
+        const gross = Number(extraction.totals && extraction.totals.gross);
+        if (!(Number.isFinite(billTotal) && Number.isFinite(gross) && Math.abs(billTotal - gross) <= config.matching.totalTolerance)) {
+          return keep(`bill ${exact.bill_number} exists with total ${fmt(billTotal)} vs invoice ${fmt(gross)} — left in the inbox`);
+        }
+        const hasPdf = !!existing && ((Array.isArray(existing.documents) && existing.documents.length > 0) || existing.has_attachment === true);
+        if (config.run.dryRun) return keep(`bill ${exact.bill_number} exists with the same total — would ${hasPdf ? '' : 'attach this PDF to it and '}remove this copy from the inbox`);
+        if (!hasPdf) {
+          if (!document) document = await downloadAsDocument(books, documentId, fileName);
+          const res = await books.attachToBill(exact.bill_id, document.buffer, document.fileName, document.mime);
+          if (!(res && res.code === 0)) return keep(`bill ${exact.bill_number} exists with the same total — attaching this PDF failed, left in the inbox`);
+        }
+        await books.deleteDocument(documentId);
+        logger.info('duplicate.removed', { document_id: documentId, bill_id: exact.bill_id, attached: !hasPdf });
+        return finish(STATUS.DUPLICATE, reason('POSTED_REMOVED', `bill ${exact.bill_number} already posted with the same total — ${hasPdf ? 'it already has a PDF' : 'this PDF attached to it'}; removed from the inbox`), ids);
       }
     }
 

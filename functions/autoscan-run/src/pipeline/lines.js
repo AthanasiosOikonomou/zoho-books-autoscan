@@ -75,16 +75,23 @@ function normCode(s) {
 }
 
 /** Keys of one PO line, in order of preference. `item` (optional) is the Books item for MPN/SKU fallback. */
-function poLineKeys(line, item, { supplierRefLabel = 'Supplier Reference' } = {}) {
+// One supplier-code field may hold several codes — one per colour/variant — separated by ; , | or new lines.
+function splitCodes(v) {
+  if (v === null || v === undefined || typeof v === 'object') return [];
+  return String(v).split(/[;,|\n\r]+/).map((x) => x.trim()).filter(Boolean);
+}
+
+function poLineKeys(line, item, { supplierRefLabel = 'Supplier Reference', supplierAliasLabel = 'Supplier Codes' } = {}) {
   const keys = [];
   const push = (v, source) => {
     if (v === null || v === undefined || typeof v === 'object') return; // some organizations return item_code as {}
     const n = normCode(v); if (n && !keys.some((k) => k.n === n)) keys.push({ n, raw: String(v), source });
   };
-  const want = supplierRefLabel.trim().toLowerCase();
-  for (const f of line.item_custom_fields || []) if (String(f.label || '').trim().toLowerCase() === want) push(f.value, 'supplier_reference');
+  const labels = [supplierRefLabel, supplierAliasLabel].filter(Boolean).map((l) => String(l).trim().toLowerCase());
+  const fromFields = (fields) => { for (const f of fields || []) if (labels.includes(String(f.label || '').trim().toLowerCase())) for (const c of splitCodes(f.value)) push(c, 'supplier_reference'); };
+  fromFields(line.item_custom_fields);
   if (item) {
-    for (const f of item.custom_fields || []) if (String(f.label || '').trim().toLowerCase() === want) push(f.value, 'supplier_reference');
+    fromFields(item.custom_fields);
     push(item.mpn, 'mpn');
     push(item.part_number, 'mpn'); // the item's "MPN" field in the Books UI is `part_number` in the API
     push(item.sku, 'sku');
@@ -94,8 +101,9 @@ function poLineKeys(line, item, { supplierRefLabel = 'Supplier Reference' } = {}
   return keys;
 }
 
-// A kit line on the PO: its name says so ("... Resin Bound Kits: ..., KIT - Aggregate + Quartz + Binder").
-const KIT_RE = /\bkits?\b/i;
+// A kit line on the PO: its name says so ("... Resin Bound Kits: ..., KIT - Aggregate + Quartz + Binder"), or it is a
+// product sold as one unit but made of components: "Two Pack", "2K", "Complete Unit", "two-component".
+const KIT_RE = /\bkits?\b|\b2k\b|\b(?:two|2)[\s-]?packs?\b|\bcomplete units?\b|\b(?:two|2)[\s-]?(?:components?|comp)\b/i;
 function isKitLine(line) {
   return KIT_RE.test(`${line.name || ''} ${line.description || ''}`);
 }
@@ -171,9 +179,15 @@ function matchLines({ extraction, po, items = new Map(), vendorRule = { rule: 'Z
     valueFallbackWide: config.lineValueFallbackWide ?? true,
     packRoundingPerItem: Number(config.packRoundingPerItem ?? 0.005), // pack ↔ each: price per item rounded to the penny
     kitRule: config.kitRule ?? true, // a kit invoiced as its separate parts is billed as the kit line of the PO
+    // components priced separately (base + hardener) are billed as their PO line: also lines not named as a kit when
+    // the components' descriptions share a word with it, and several such products on one invoice
+    componentRule: config.componentRule ?? true,
+    groupVariants: config.lineGroupVariants ?? true, // several colour lines may add up on one PO line
+    supplierAliasLabel: config.supplierAliasLabel ?? 'Supplier Codes',
   };
   const notes = [];
   const problems = []; // { code, text }
+  const inPriceBand = (rate, poRate, guard) => { if (!(poRate > 0) || !Number.isFinite(rate)) return false; const d = round2(rate - poRate); const b = priceBand(poRate, cfg, guard); return d <= b.up + 1e-9 && -d <= b.down + 1e-9; };
   const poLines = (po.line_items || []).map((l) => ({ ...l, _carriage: isCarriageLine(l, cfg.carriageItemId) }));
   const productPo = poLines.filter((l) => !l._carriage);
   const carriagePo = poLines.filter((l) => l._carriage);
@@ -237,8 +251,12 @@ function matchLines({ extraction, po, items = new Map(), vendorRule = { rule: 'Z
     const code = normCode(p.inv.mpn);
     if (!code) continue;
     for (const k of keyed) { const key = k.keys.find((x) => x.n === code); if (key) { p.hit = k.line; p.via = key.source; break; } }
-    if (!p.hit) { // tolerate a PO code that is a prefix/suffix of the invoice code or vice versa (pack sizes appended)
-      for (const k of keyed) { const key = k.keys.find((x) => x.n.length >= 4 && (code.startsWith(x.n) || x.n.startsWith(code))); if (key) { p.hit = k.line; p.via = `${key.source}~`; break; } }
+    if (!p.hit) { // tolerate a PO code that is a prefix/suffix of the invoice code or vice versa (pack sizes, colours appended)
+      const pre = [];
+      for (const k of keyed) { const key = k.keys.find((x) => x.n.length >= 4 && (code.startsWith(x.n) || x.n.startsWith(code))); if (key) pre.push({ k, key }); }
+      // a base code shared by several PO lines (two sizes of one product): only the one line inside the price rule
+      const pick = pre.length === 1 ? pre[0] : (pre.length > 1 && Number.isFinite(p.rate) ? ((x) => (x.length === 1 ? x[0] : null))(pre.filter(({ k }) => inPriceBand(p.rate, Number(k.line.rate)))) : null);
+      if (pick) { p.hit = pick.k.line; p.via = `${pick.key.source}~`; p.prefix = pick.key.raw; }
     }
   }
 
@@ -272,48 +290,98 @@ function matchLines({ extraction, po, items = new Map(), vendorRule = { rule: 'Z
     for (const p of unmatched) {
       if (p.candidates.length !== 1) continue;
       const line = p.candidates[0];
-      if (unmatched.some((o) => o !== p && o.candidates.includes(line))) { p.contested = true; continue; }
-      const word = shareWord(p.inv.description, `${line.name || ''} ${line.description || ''}`);
+      const text = `${line.name || ''} ${line.description || ''}`;
+      const rivals = unmatched.filter((o) => o !== p && o.candidates.includes(line));
+      if (rivals.length) {
+        // several invoice lines for the one PO line — the same product in several colours: billed together when each of
+        // them fits only this line, each shares a word with it, and together they stay within its open quantity
+        const group = [p, ...rivals];
+        const together = cfg.groupVariants && group.every((o) => o.candidates.length === 1 && shareWord(o.inv.description, text))
+          && round2(group.reduce((s, o) => s + o.qty, 0)) <= remainingQty(line) + 1e-9;
+        if (!together) { p.contested = true; continue; }
+        p.hit = line; p.via = 'value'; p.grouped = group.length;
+        continue;
+      }
+      const word = shareWord(p.inv.description, text);
       if (!word && !singlePair) { p.noWord = line; continue; }
       p.hit = line; p.via = 'value'; p.single = !word;
     }
   }
 
-  // 4) kit: the supplier invoices as separate parts a kit that the PO orders as one line. The invoice lines that match
-  //    nothing else — plus any line already matched to that kit line itself — are billed as the kit when together they
-  //    make up what is still open on it (kits = the open quantity, price per kit = their total / kits) within the usual
-  //    price rule. Only PO lines named as a kit, at least two parts, and exactly one kit line that fits; otherwise the
-  //    lines stay LINE_UNMATCHED and the report says why.
+  // 4) kit / components: the supplier invoices as separate, separately priced parts a product that the PO orders as one
+  //    line — a kit, or a two-pack product invoiced as base + hardener. The invoice lines that match nothing else (plus
+  //    any line matched to that PO line by a part's code but not priced like it) are billed as that line when together
+  //    they make up what is still open on it (units = the open quantity, price = their total / units) within the usual
+  //    price rule. A part may go to a PO line named as a kit / two pack / 2K / complete unit, or (COMPONENT_RULE) to any
+  //    open product line whose name shares a word with the part's description. Several products on one invoice are
+  //    allowed; every PO line used needs at least two parts, and there must be exactly one way to split the parts.
+  //    Otherwise the lines stay LINE_UNMATCHED and the report says why.
   const kitEntries = [];
   const kitProblems = [];
   const leftovers = priced.filter((p) => !p.hit);
   if (cfg.kitRule && leftovers.length) {
     const partValue = (p) => (Number.isFinite(p.lineTotal) ? p.lineTotal : (Number.isFinite(p.rate) ? p.qty * p.rate : NaN));
-    const fitting = []; const tried = [];
+    const lineText = (l) => `${l.name || ''} ${l.description || ''}`;
+    const reaches = (p, c) => c.named || (cfg.componentRule && shareWord(p.inv.description, lineText(c.line)));
+    const cands = [];
     for (const k of keyed) {
       const line = k.line; const open = remainingQty(line); const poRate = Number(line.rate);
-      if (!isKitLine(line) || !(open > 0) || !(poRate > 0)) continue;
-      // a line matched to the kit line that is priced like the kit IS the kit (invoiced whole): no parts to collect
+      if (!(open > 0) || !(poRate > 0)) continue;
+      const named = isKitLine(line);
+      if (!named && !cfg.componentRule) continue;
+      // a line matched to this PO line that is priced like it IS the product (invoiced whole): no parts to collect
       const own = priced.filter((p) => p.hit && p.hit.line_item_id === line.line_item_id);
-      if (own.some((p) => { const b = priceBand(poRate, cfg); const d = round2(p.rate - poRate); return Number.isFinite(p.rate) && d <= b.up + 1e-9 && -d <= b.down + 1e-9; })) continue;
-      const parts = [...leftovers, ...own];
-      if (parts.length < 2 || parts.some((p) => !Number.isFinite(partValue(p)))) continue;
-      const total = round2(parts.reduce((s, p) => s + partValue(p), 0));
-      const rate = round4(total / open);
-      const d = round2(rate - poRate); const band = priceBand(poRate, cfg);
-      const entry = { line, parts, total, rate, open, poRate, own: own.length };
-      if (d <= band.up + 1e-9 && -d <= band.down + 1e-9) fitting.push(entry); else tried.push(entry);
+      if (own.some((p) => inPriceBand(p.rate, poRate))) continue;
+      if (own.length && !named) continue; // only a kit-named line takes lines matched to it by code as parts
+      const c = { line, open, poRate, named, own };
+      if (leftovers.some((p) => reaches(p, c))) cands.push(c);
     }
-    if (fitting.length === 1) {
-      const kit = fitting[0];
-      for (const p of kit.parts) { p.kit = kit; p.hit = null; }
-      kitEntries.push({ inv: { mpn: null, description: kit.line.name, quantity: kit.open }, qty: kit.open, rate: kit.rate, lineTotal: kit.total, pre: kit.parts.flatMap((p) => p.pre.map((n) => `${p.inv.mpn || p.inv.description}: ${n}`)), hit: kit.line, via: 'kit', parts: kit.parts.map((p) => p.inv.mpn || p.inv.description), candidates: [] });
-    } else if (fitting.length > 1) {
-      kitProblems.push({ code: 'LINE_UNMATCHED', text: `the ${leftovers.length} invoice lines not on the PO add up to ${round2(leftovers.reduce((s, p) => s + partValue(p), 0)).toFixed(2)}, which fits more than one kit line (${fitting.slice(0, 3).map((f) => f.line.name).join('; ')}) — not billed as a kit` });
-    } else if (tried.length === 1 && !tried[0].own) {
-      const t = tried[0];
-      const pct = `${t.rate > t.poRate ? '+' : ''}${((t.rate - t.poRate) / t.poRate * 100).toFixed(1)}%`;
-      kitProblems.push({ code: 'LINE_UNMATCHED', text: `the ${t.parts.length} invoice lines not on the PO (${t.parts.map((p) => p.inv.mpn || p.inv.description).slice(0, 6).join(', ')}) add up to ${t.total.toFixed(2)} = ${t.open} × ${price(t.rate)} vs the kit line "${t.line.name}" at ${t.poRate.toFixed(2)} (${pct}) — not billed as the kit` });
+    const options = leftovers.map((p) => cands.filter((c) => reaches(p, c)));
+    const idxs = leftovers.map((_, i) => i).filter((i) => options[i].length);
+    let combos = 1; for (const i of idxs) combos *= options[i].length;
+    const evaluate = (assign) => {
+      const groups = new Map();
+      for (const i of idxs) { const c = assign[i]; if (!groups.has(c)) groups.set(c, [...c.own]); groups.get(c).push(leftovers[i]); }
+      const entries = [];
+      for (const [c, parts] of groups) {
+        if (parts.length < 2 || parts.some((p) => !Number.isFinite(partValue(p)))) return null;
+        // a part priced like the whole line on its own is that product (a colour/variant line), not a component of it
+        if (parts.some((p) => inPriceBand(p.rate, c.poRate))) return null;
+        const total = round2(parts.reduce((s, p) => s + partValue(p), 0));
+        const rate = round4(total / c.open);
+        // each part's price is rounded to the penny on its own (and a surcharge spread over it): a penny per part
+        const guard = round2(cfg.priceAbs * parts.length);
+        if (!inPriceBand(rate, c.poRate, guard)) return null;
+        entries.push({ line: c.line, named: c.named, parts, total, rate, open: c.open, poRate: c.poRate, own: c.own.length, guard });
+      }
+      return entries;
+    };
+    const valid = [];
+    if (idxs.length && combos <= 50000) {
+      const assign = new Array(leftovers.length).fill(null);
+      const walk = (j) => {
+        if (valid.length > 1) return; // one way, or more than one: nothing else matters
+        if (j === idxs.length) { const e = evaluate(assign); if (e) valid.push(e); return; }
+        for (const c of options[idxs[j]]) { assign[idxs[j]] = c; walk(j + 1); }
+      };
+      walk(0);
+    }
+    if (valid.length === 1) {
+      for (const kit of valid[0]) {
+        for (const p of kit.parts) { p.kit = kit; p.hit = null; }
+        kitEntries.push({ inv: { mpn: null, description: kit.line.name, quantity: kit.open }, qty: kit.open, rate: kit.rate, lineTotal: kit.total, pre: kit.parts.flatMap((p) => p.pre.map((n) => `${p.inv.mpn || p.inv.description}: ${n}`)), hit: kit.line, via: 'kit', named: kit.named, guard: kit.guard, parts: kit.parts.map((p) => p.inv.mpn || p.inv.description), candidates: [] });
+      }
+    } else if (valid.length > 1) {
+      const names = [...new Set(valid.flatMap((e) => e.map((x) => x.line.name)))];
+      kitProblems.push({ code: 'LINE_UNMATCHED', text: `the ${idxs.length} invoice lines not on the PO add up to ${round2(idxs.reduce((s, i) => s + (partValue(leftovers[i]) || 0), 0)).toFixed(2)}, which fits more than one kit line (${names.slice(0, 3).join('; ')}) — not billed as a kit` });
+    } else if (cands.length === 1 && !cands[0].own.length && idxs.length >= 2 && idxs.every((i) => Number.isFinite(partValue(leftovers[i])))) {
+      const c = cands[0]; const parts = idxs.map((i) => leftovers[i]);
+      const total = round2(parts.reduce((s, p) => s + partValue(p), 0)); const rate = round4(total / c.open);
+      // said only when the parts' price is the reason: lines priced like the product are variants, reported on their own
+      if (!(parts.some((p) => inPriceBand(p.rate, c.poRate)) || inPriceBand(rate, c.poRate))) {
+      const pct = `${rate > c.poRate ? '+' : ''}${((rate - c.poRate) / c.poRate * 100).toFixed(1)}%`;
+      kitProblems.push({ code: 'LINE_UNMATCHED', text: `the ${parts.length} invoice lines not on the PO (${parts.map((p) => p.inv.mpn || p.inv.description).slice(0, 6).join(', ')}) add up to ${total.toFixed(2)} = ${c.open} × ${price(rate)} vs the ${c.named ? 'kit line' : 'PO line'} "${c.line.name}" at ${c.poRate.toFixed(2)} (${pct}) — not billed as ${c.named ? 'the kit' : 'that line'}` });
+      }
     }
   }
 
@@ -326,7 +394,9 @@ function matchLines({ extraction, po, items = new Map(), vendorRule = { rule: 'Z
     if (!hit) {
       const what = `"${inv.mpn || inv.description}" (qty ${inv.quantity})`;
       let text;
-      if (p.candidates.length > 1 || p.contested) {
+      if (p.contested && p.candidates.length === 1) {
+        text = `${what} has no code on the PO and another invoice line fits the same PO line "${p.candidates[0].name}" (together more than is open, or a description without a shared word) — not matched`;
+      } else if (p.candidates.length > 1 || p.contested) {
         text = `${what} has no code on the PO and its value fits more than one line (${p.candidates.slice(0, 3).map((l) => l.name).join('; ')}) — not matched`;
       } else if (p.noWord) {
         text = `${what} has no code on the PO; "${p.noWord.name}" fits by value but the descriptions share no word — not matched`;
@@ -345,11 +415,12 @@ function matchLines({ extraction, po, items = new Map(), vendorRule = { rule: 'Z
     const prev = byPo.get(hit.line_item_id) || 0;
     const remaining = remainingQty(hit);
     if (p.via === 'kit') {
-      notes.push(`${label}: invoiced as ${p.parts.length} separate parts (${p.parts.join(', ')}) totalling ${lineTotal.toFixed(2)} — billed as the kit, ${qty} × ${price(rate)}`);
+      notes.push(`${label}: invoiced as ${p.parts.length} separate parts (${p.parts.join(', ')}) totalling ${lineTotal.toFixed(2)} — billed as ${/\bkits?\b/i.test(`${hit.name || ''} ${hit.description || ''}`) ? 'the kit' : 'this PO line'}, ${qty} × ${price(rate)}`);
     }
+    if (p.prefix && inv.mpn && normCode(inv.mpn) !== normCode(p.prefix)) notes.push(`${label}: supplier code ${inv.mpn} matched on the base code ${p.prefix} of PO line "${hit.name}"`);
     if (p.via === 'value') {
       const own = supplierSide(keyed.find((k) => k.line === hit) || { keys: [] });
-      const how = `matched by value (${qty} × ${Number.isFinite(rate) ? rate.toFixed(2) : '?'})${p.single ? ', the only product line on the invoice and on the PO' : ''}`;
+      const how = `matched by value (${qty} × ${Number.isFinite(rate) ? rate.toFixed(2) : '?'})${p.single ? ', the only product line on the invoice and on the PO' : ''}${p.grouped ? `, one of ${p.grouped} invoice lines (colours / variants) billed together on this PO line` : ''}`;
       if (own) {
         const ownName = own.source === 'mpn' ? 'MPN' : cfg.supplierRefLabel;
         notes.push(`${label}: ${inv.mpn ? `supplier code ${inv.mpn} is not the item's ${ownName} ${own.raw}` : `no supplier code on the invoice line (item's ${ownName} ${own.raw})`} — PO line "${hit.name}" ${how}`);
@@ -373,7 +444,7 @@ function matchLines({ extraction, po, items = new Map(), vendorRule = { rule: 'Z
       const d = round2(rate - poRate);
       const pct = `${d > 0 ? '+' : ''}${((rate - poRate) / poRate * 100).toFixed(1)}%`;
       // a pack ↔ each line carries the per-item rounding as its guard (both directions: rounding, not a price change)
-      const guard = pack ? Math.max(cfg.priceAbs, pack.rounding) : cfg.priceAbs;
+      const guard = pack ? Math.max(cfg.priceAbs, pack.rounding) : (p.guard || cfg.priceAbs);
       const { down: tolDown, up: tolUp } = priceBand(poRate, cfg, guard);
       const incl = surFactor !== 1 ? ` incl. the ${surPct} surcharge` : '';
       if (d > tolUp) {
@@ -427,7 +498,10 @@ function matchLines({ extraction, po, items = new Map(), vendorRule = { rule: 'Z
   }
 
   const quantities = {}; const rates = {};
-  for (const m of matched) { quantities[m.po.line_item_id] = round2((quantities[m.po.line_item_id] || 0) + m.qty); rates[m.po.line_item_id] = m.rate; }
+  // several invoice lines on one PO line (colours): the bill line carries their total quantity at the weighted price
+  const value = {};
+  for (const m of matched) { const id = m.po.line_item_id; quantities[id] = round2((quantities[id] || 0) + m.qty); value[id] = (value[id] || 0) + m.qty * m.rate; }
+  for (const id of Object.keys(quantities)) rates[id] = quantities[id] > 0 ? round4(value[id] / quantities[id]) : 0;
   const partial = productPo.some((l) => remainingQty(l) > 0 && !(quantities[l.line_item_id] >= remainingQty(l)));
   const first = problems[0] || null;
   return {

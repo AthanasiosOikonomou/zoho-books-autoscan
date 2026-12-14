@@ -130,8 +130,8 @@ function buildDailyReport({ day, docs, open, runs, config }) {
   }
   if (dupes.length) {
     h.push(section(`Duplicates ${pt} — nothing to do`, dupes.length, '#5c6b7a'));
-    h.push(tableOpen(['Document', 'Supplier', 'Invoice #', 'Existing bill', '']));
-    for (const r of dupes) h.push(`<tr>${td(esc(r.file_name))}${td(esc(r.vendor_name))}${td(esc(r.invoice_number))}${td(esc(r.bill_number || r.credit_number))}${td(billLink(r) ? link(billLink(r), 'Open bill') : creditLink(r) ? link(creditLink(r), 'Open credit') : '')}</tr>`);
+    h.push(tableOpen(['Document', 'Supplier', 'Invoice #', 'Existing bill', 'Inbox', '']));
+    for (const r of dupes) h.push(`<tr>${td(esc(r.file_name))}${td(esc(r.vendor_name))}${td(esc(r.invoice_number))}${td(esc(r.bill_number || r.credit_number))}${td(r.reason_code === 'POSTED_REMOVED' ? 'Removed — already posted' : (/total|failed/.test(r.reason_text || '') ? esc(r.reason_text) : 'Left in place'))}${td(billLink(r) ? link(billLink(r), 'Open bill') : creditLink(r) ? link(creditLink(r), 'Open credit') : '')}</tr>`);
     h.push(`</table>`);
   }
   // footer

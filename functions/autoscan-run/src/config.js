@@ -128,6 +128,19 @@ function loadConfig(rawEnv = process.env, { environment } = {}) {
       // A kit the PO orders as one line, invoiced as its separate parts: the invoice lines that match nothing else are
       // billed as the kit when together they make up the kit line still open on the PO (usual price rule, one candidate).
       kitRule: bool(env.KIT_RULE, true),
+      // Extends the kit rule: separately priced components (base + hardener of a two-pack product) are billed as their
+      // PO line when it is named as two pack / 2K / complete unit or shares a word with the components; several such
+      // products per invoice. false = only PO lines named as a kit, one per invoice.
+      componentRule: bool(env.COMPONENT_RULE, true),
+      // A document whose supplier invoice number is already a bill for that vendor WITH THE SAME TOTAL (posted by hand,
+      // or from another copy) leaves the inbox: attached to that bill first when it has no PDF. A different total stays.
+      // false = every duplicate is left in place and flagged.
+      removePostedDuplicates: bool(env.REMOVE_POSTED_DUPLICATES, true),
+      // Several invoice lines (colours / variants of one product) may add up on one PO line, by code or by value.
+      lineGroupVariants: bool(env.LINE_GROUP_VARIANTS, true),
+      // Optional item custom field with extra supplier codes (one per colour), besides the Supplier Reference itself —
+      // either may hold several codes separated by ; , or |.
+      supplierAliasLabel: env.SUPPLIER_ALIAS_LABEL || 'Supplier Codes',
     },
 
     // --- Queue / run behaviour ---------------------------------------------

@@ -70,6 +70,7 @@ async function runAutoscan(deps) {
       maxAttempts: config.run.maxAttempts,
       limit: config.run.maxRetryPerRun,
       recheckBefore: recheckStamp(startedAt, config.run),
+      includeDuplicates: !!config.matching.removePostedDuplicates,
     })).filter((r) => byId.has(String(r.document_id))); // must still be in the inbox
 
     logger.info('run.scan', { profile: config.profile || 'sandbox', inbox: inbox.length, known: known.size, new: newDocs.length, retry: retryRecords.length, skipped_old: skippedOld, scan_since: config.run.scanSince, recheck_held_before: config.run.recheckHeldBefore, dry_run: config.run.dryRun });

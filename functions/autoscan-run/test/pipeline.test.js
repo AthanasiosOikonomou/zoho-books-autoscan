@@ -124,12 +124,30 @@ test('exception stays in inbox, is NOT re-extracted, and is retried only after t
   pos.pop();
 });
 
-test('duplicate supplier invoice number → DUPLICATE, nothing created, file kept', async () => {
+test('duplicate supplier invoice number → DUPLICATE, nothing created, file kept (REMOVE_POSTED_DUPLICATES=false)', async () => {
   const books = fakeBooks({ docs: [{ document_id: 'd3', file_name: 'c.pdf', transactions: [] }], pos, bills: [{ bill_id: 'old', bill_number: 'INV-d3', vendor_id: 'v1', total: 120 }] });
   const ex = fakeExtractor({ d3: { po_reference: 'PO-00001', gross: 120 } });
   const store = new JsonFileStore(); const m = mailer();
-  const r = await runAutoscan({ config: cfg({ DRY_RUN: 'false' }), books: books.api, extractor: ex, store, mailer: m, logger });
+  const r = await runAutoscan({ config: cfg({ DRY_RUN: 'false', REMOVE_POSTED_DUPLICATES: 'false' }), books: books.api, extractor: ex, store, mailer: m, logger });
   assert.equal(r.results[0].status, STATUS.DUPLICATE); assert.equal(books.state.created.length, 0); assert.equal(books.state.deleted.length, 0);
+});
+
+test('already posted with the same total → the copy is attached to that bill when it has no PDF and removed from the inbox; a different total stays; dry-run only says so', async () => {
+  const run = async (bill, over = {}, gross = 120) => {
+    const books = fakeBooks({ docs: [{ document_id: 'd3', file_name: 'c.pdf', transactions: [] }], pos, bills: [{ bill_id: 'old', bill_number: 'INV-d3', vendor_id: 'v1', total: 120, ...bill }] });
+    const store = new JsonFileStore();
+    const r = await runAutoscan({ config: cfg({ DRY_RUN: 'false', ...over }), books: books.api, extractor: fakeExtractor({ d3: { po_reference: 'PO-00001', gross } }), store, mailer: mailer(), logger });
+    return { r: r.results[0], books, row: (await store.getByDocumentIds(['d3'])).get('d3') };
+  };
+  const a = await run({});
+  assert.equal(a.r.status, STATUS.DUPLICATE); assert.equal(a.r.reason_code, 'POSTED_REMOVED'); assert.match(a.r.reason_text, /this PDF attached to it; removed from the inbox/);
+  assert.deepEqual(a.books.state.attached, ['old']); assert.deepEqual(a.books.state.deleted, ['d3']); assert.equal(a.books.state.created.length, 0);
+  const b = await run({ documents: [{ file_name: 'already.pdf' }] }, {}, 120.4);
+  assert.equal(b.r.reason_code, 'POSTED_REMOVED'); assert.match(b.r.reason_text, /it already has a PDF/); assert.deepEqual(b.books.state.attached, []); assert.deepEqual(b.books.state.deleted, ['d3']);
+  const c = await run({}, {}, 135);
+  assert.equal(c.r.reason_code, 'DUPLICATE'); assert.match(c.r.reason_text, /total 120\.00 vs invoice 135\.00 — left in the inbox/); assert.deepEqual(c.books.state.deleted, []);
+  const d = await run({}, { DRY_RUN: 'true' });
+  assert.equal(d.r.reason_code, 'DUPLICATE'); assert.match(d.r.reason_text, /would attach this PDF to it and remove this copy/); assert.deepEqual(d.books.state.deleted, []); assert.deepEqual(d.books.state.attached, []);
 });
 
 test('a PO with an existing bill still gets a NEW bill for a different invoice (partial deliveries)', async () => {

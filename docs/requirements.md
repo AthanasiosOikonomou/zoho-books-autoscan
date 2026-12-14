@@ -97,6 +97,14 @@ The supplier's code always comes first. Only when an invoice line matches no cod
 
 The report names the code to add to the item so the next invoice matches properly. Two candidates — the same product in two colours at one price — go to review as `LINE_UNMATCHED`. A description alone is never accepted as a key for money; a unique value is.
 
+**Colour and variant lines.** A supplier may print one code per colour against a single base item:
+
+- the *Supplier Reference* (and an optional *Supplier Codes* item field, `SUPPLIER_ALIAS_LABEL`) may hold several codes separated by `;`, `,` or `|`;
+- a code also matches the supplier's codes that start with it — `PM255` matches `PM255-RAL9010-20L`. When a base code is shared by several PO lines (two sizes), only the one line inside the price rule takes it;
+- several invoice lines may add up on one PO line within its open quantity (`LINE_GROUP_VARIANTS` [true]), by code or by value (each line fits only that PO line and shares a word with it). The bill line carries the total quantity at the weighted price.
+
+**Separately priced components.** A product the PO orders as one line — a two-pack paint, a complete unit — may be invoiced as base + hardener, each with its own price. Those lines are billed as the PO line when their total ÷ its open quantity passes the price policy (a penny of rounding per part). A part may go to a line named as a kit / two pack / 2K / complete unit, or to any open product line whose name shares a word with the part's description; several products on one invoice are allowed, each PO line needs at least two parts, no part may be priced like the whole line on its own (that is a variant, not a component), and there must be exactly one way to split the parts. `COMPONENT_RULE` [true]
+
 **Wider value match** `LINE_VALUE_FALLBACK_WIDE` [true] relaxes three of those conditions, keeping the uniqueness checks:
 
 - the price may sit anywhere inside the line price rule (up to 5 % below, a penny above); a line that fits to the penny always wins over one that only fits inside the band;
@@ -125,7 +133,9 @@ Suppliers ship and invoice an order in parts. Each supplier invoice becomes its 
 
 ## 11. Duplicates
 
-The same supplier invoice number for the same vendor is never billed twice — checked against the bills in Books and against the other documents of the same run. The duplicate file is left in the inbox, flagged, and never deleted automatically.
+The same supplier invoice number for the same vendor is never billed twice — checked against the bills in Books and against the other documents of the same run.
+
+When the existing bill carries **the same total** (within the £1 tolerance) — it was posted by hand, or from another copy of the same invoice — the document is attached to that bill if the bill has no PDF yet, and then removed from the inbox; the digest lists it as "Removed — already posted". A duplicate whose bill has a different total is left in the inbox and flagged. `REMOVE_POSTED_DUPLICATES` [true]. After a deploy, duplicates left in the inbox earlier are checked once under this rule.
 
 ## 12. Credit notes
 

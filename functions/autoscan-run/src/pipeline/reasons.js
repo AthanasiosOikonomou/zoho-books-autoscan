@@ -9,6 +9,7 @@ const REASONS = Object.freeze({
   LOW_CONFIDENCE: { retry: true, action: 'The reader was not confident about this document. Review the values shown; fix the PO if needed or bill manually.' },
   PO_NOT_FOUND: { retry: true, action: 'The PO reference printed on the invoice does not exist in Books. Create or correct the PO; it will be re-checked automatically.' },
   TOTAL_MISMATCH: { retry: true, action: 'Invoice total differs from the PO. Amend the PO (or the invoice with the supplier); it will be re-checked automatically.' },
+  POSTED_REMOVED: { retry: false, action: 'Already posted (by hand or by an earlier run) with the same total. The PDF is on that bill and the copy was removed from the inbox — nothing to do.' },
   DUPLICATE: { retry: false, action: 'A bill with this supplier invoice number already exists for this vendor. No action needed unless the existing bill is wrong; the inbox file was left in place.' },
   UNSUPPORTED_FILE: { retry: false, action: 'File type not supported (not PDF/JPG/PNG). Convert or bill manually.' },
   PAGE_LIMIT: { retry: false, action: 'Document exceeds the page limit (likely a statement or catalogue). Bill manually.' },

@@ -28,7 +28,7 @@ A document's **status** says where it stands; an exception also carries a **reas
 |---|---|---|
 | `BILLED` | Bill created from the PO, document attached, inbox file deleted. | Closed |
 | `CREDITED` | Vendor credit created from a credit note. | Closed |
-| `DUPLICATE` | The supplier invoice (or credit note) number already exists for this vendor. Nothing was written; the file stays in the inbox. | Closed |
+| `DUPLICATE` | The supplier invoice (or credit note) number already exists for this vendor. Nothing was billed. Reason `POSTED_REMOVED`: the existing bill has the same total — the PDF was attached to it if needed and the copy removed from the inbox. Reason `DUPLICATE`: a different total (or removal switched off) — the file stays in the inbox. | Closed |
 | `WOULD_BILL` / `WOULD_CREDIT` | Matched, but the run was a dry run. The first live run acts on it. | Open |
 | `BILLED_NO_ATTACH` | The bill exists but the attachment was not confirmed. The next run attaches only. | Open |
 | `EXCEPTION` | Could not be processed; see the reason code. | Open |

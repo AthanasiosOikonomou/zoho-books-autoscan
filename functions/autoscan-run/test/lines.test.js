@@ -249,10 +249,16 @@ test('value fallback: an item without a supplier code is matched by value only w
   const twins = { line_items: [plain('w', 'Stair Nosing White', 2, 31.4), plain('b', 'Stair Nosing Black', 2, 31.4)] };
   const amb = un(inv([{ mpn: 'SN-W', d: 'Stair Nosing White', quantity: 2, unit_price: 31.4 }, { mpn: 'SN-B', d: 'Stair Nosing Black', quantity: 2, unit_price: 31.4 }]), twins);
   assert.equal(amb.ok, false); assert.equal(amb.problems.length, 2); assert.match(amb.reason.text, /has no code on the PO and its value fits more than one line \(Stair Nosing White; Stair Nosing Black\)/);
-  // two invoice lines that could both take the one open line → neither
+  // two invoice lines that could both take the one open line: billed together when they fit its open quantity
+  // (LINE_GROUP_VARIANTS); without grouping, or beyond the open quantity → neither
   const one = { line_items: [plain('w', 'Stair Nosing White', 4, 31.4)] };
-  const contested = un(inv([{ mpn: 'SN-W', d: 'Stair Nosing White', quantity: 2, unit_price: 31.4 }, { mpn: 'SN-X', d: 'Stair Nosing White', quantity: 2, unit_price: 31.4 }]), one);
+  const two = inv([{ mpn: 'SN-W', d: 'Stair Nosing White', quantity: 2, unit_price: 31.4 }, { mpn: 'SN-X', d: 'Stair Nosing White', quantity: 2, unit_price: 31.4 }]);
+  const contested = un(two, one, { LINE_GROUP_VARIANTS: 'false' });
   assert.equal(contested.problems.length, 2); assert.equal(contested.reason.code, 'LINE_UNMATCHED');
+  const grouped = un(two, one);
+  assert.equal(grouped.ok, true, JSON.stringify(grouped.problems)); assert.deepEqual(grouped.quantities, { w: 4 });
+  assert.match(grouped.notes.join(' '), /one of 2 invoice lines \(colours \/ variants\) billed together on this PO line/);
+  assert.equal(un(two, { line_items: [plain('w', 'Stair Nosing White', 3, 31.4)] }).reason.code, 'LINE_UNMATCHED', 'together more than is open');
   // pack ↔ each also applies to a value match
   const packed = un(inv([{ mpn: 'SN-W', d: 'Stair Nosing White', quantity: 6, unit_price: 5 }]), { line_items: [plain('w', 'Stair Nosing White (box of 6)', 1, 30)] });
   assert.equal(packed.ok, true, JSON.stringify(packed.problems)); assert.deepEqual(packed.quantities, { w: 1 });
@@ -391,4 +397,61 @@ test('rows without a price (components listed under a priced line) are ignored a
   // the reader missed the price of a real line: the invoice total no longer adds up → review
   const missed = matchLines({ extraction: { line_items: lines, charges: [{ description: 'Freight costs', amount: 47 }], totals: { net: 729, vat: 145.8, carriage: 47, gross: 874.8 } }, po, vendorRule: ZERO, config: cfg() });
   assert.equal(missed.reason.code, 'TOTAL_MISMATCH');
+});
+
+// ---- colour lines against one PO line; separately priced components of two-pack products
+test('colour lines: several codes in the Supplier Reference, a base code matches its colour variants, several lines add up on one PO line at the weighted price', () => {
+  const run = (extraction, po, over = {}, items = new Map()) => matchLines({ extraction, po, items, vendorRule: ZERO, config: cfg(over) });
+  // base code on the item: every colour code that starts with it matches; quantities add up, the bill carries the weighted price
+  const po = { line_items: [poLine('g', 'PM255', 10, 30, { name: 'Gloss Finish: 5L, (COLOUR)' })] };
+  const x = inv([
+    { mpn: 'PM255-RAL9010-5L', d: 'GLOSS FINISH WHITE 5L', quantity: 4, unit_price: 30 },
+    { mpn: 'PM255-RAL9005-5L', d: 'GLOSS FINISH BLACK 5L', quantity: 3, unit_price: 29 },
+    { mpn: 'PM255-RAL7035-5L', d: 'GLOSS FINISH GREY 5L', quantity: 3, unit_price: 30 },
+  ]);
+  const r = run(x, po);
+  assert.equal(r.ok, true, JSON.stringify(r.problems)); assert.deepEqual(r.quantities, { g: 10 }); assert.equal(r.rates.g, 29.7); assert.equal(r.partial, false);
+  assert.match(r.notes.join(' '), /supplier code PM255-RAL9005-5L matched on the base code PM255/);
+  // together beyond the open quantity → QTY_EXCEEDS
+  assert.equal(run(inv([{ mpn: 'PM255-RAL9010-5L', quantity: 8, unit_price: 30 }, { mpn: 'PM255-RAL9005-5L', quantity: 3, unit_price: 30 }]), po).reason.code, 'QTY_EXCEEDS');
+  // codes that share no base: listed in the Supplier Reference separated by ; (or in a "Supplier Codes" item field)
+  const listed = { line_items: [poLine('t', 'TC-2100-04; TB2107TN, TB5005', 5, 67.03, { name: 'Topcoat Custom Colour' })] };
+  const t = run(inv([{ mpn: 'TB2107TN', quantity: 2, unit_price: 67.03 }, { mpn: 'TB5005', quantity: 3, unit_price: 67.03 }]), listed);
+  assert.equal(t.ok, true, JSON.stringify(t.problems)); assert.deepEqual(t.quantities, { t: 5 });
+  const viaAlias = run(inv([{ mpn: 'XY-77', quantity: 1, unit_price: 67.03 }]), { line_items: [poLine('t', 'TC-2100-04', 5, 67.03, { name: 'Topcoat' })] }, {}, new Map([['it-t', { custom_fields: [{ label: 'Supplier Codes', value: 'XY-77 | XY-78' }] }]]));
+  assert.equal(viaAlias.ok, true, JSON.stringify(viaAlias.problems));
+  // a base code shared by two sizes: only the line inside the price rule takes it; neither → not matched by code
+  const sizes = { line_items: [poLine('s5', 'PA7700', 3, 79.53, { name: 'Acrylic Urethane 5L' }), poLine('s20', 'PA7700', 2, 290, { name: 'Acrylic Urethane 20L' })] };
+  const sz = run(inv([{ mpn: 'PA7700SG-BLACK-20L', d: 'ACRYLIC URETHANE 20L', quantity: 2, unit_price: 288 }]), sizes);
+  assert.equal(sz.ok, true, JSON.stringify(sz.problems)); assert.deepEqual(sz.quantities, { s20: 2 });
+  assert.equal(poLineKeys(poLine('m', 'A-1; B-2 ,C-3|D-4', 1, 1)).map((k) => k.raw).join(' '), 'A-1 B-2 C-3 D-4');
+});
+
+test('components: base + hardener priced separately are billed as the two-pack PO line; several products on one invoice; ambiguity and price still go to review', () => {
+  const plain = (id, name, qty, rate) => poLine(id, null, qty, rate, { name, sku: `INT-${id}` });
+  const run = (extraction, po, over = {}) => matchLines({ extraction, po, vendorRule: ZERO, config: cfg(over) });
+  // one two-pack line (named "Two Pack"): base 5L + activator 1L
+  const tp = { line_items: [plain('c', 'Polyurethane Topcoat Two Pack: 2K, 6L, Matt', 1, 98.4), carriage(0.01)] };
+  const r = run(inv([{ mpn: 'PU-BASE-5L', d: 'PU TOPCOAT BASE 5L', quantity: 1, unit_price: 82 }, { mpn: 'PU-ACT-1L', d: 'ACTIVATOR 1L', quantity: 1, unit_price: 16 }]), tp);
+  assert.equal(r.ok, true, JSON.stringify(r.problems)); assert.deepEqual(r.quantities, { c: 1 }); assert.equal(r.rates.c, 98);
+  assert.match(r.notes.join(' '), /invoiced as 2 separate parts \(PU-BASE-5L, PU-ACT-1L\) totalling 98\.00 — billed as this PO line, 1 × 98\.00/);
+  // two products not named as kits, each invoiced as comp A + comp B; the parts go to the line they share a word with
+  const two = { line_items: [plain('b', 'Zinc Primer: 9L, Grey, Matt', 1, 169.71), plain('p', 'Epoxy Express (Off White- 20L- Matt)', 1, 157), carriage(100)] };
+  const parts = [
+    { mpn: 'BAR-A', d: 'ZINC PRIMER 80 COMP A GREY', quantity: 1, unit_price: 140 },
+    { mpn: 'BAR-B', d: 'ZINC PRIMER 80 COMP B', quantity: 1, unit_price: 29.71 },
+    { mpn: 'PGE-A', d: 'EPOXY EXPRESS COMP A OFF WHITE', quantity: 1, unit_price: 125 },
+    { mpn: 'PGE-B', d: 'EPOXY EXPRESS COMP B', quantity: 1, unit_price: 30 },
+  ];
+  const j = run(inv(parts, 100), two);
+  assert.equal(j.ok, true, JSON.stringify(j.problems)); assert.deepEqual(j.quantities, { b: 1, p: 1 }); assert.equal(j.rates.p, 155);
+  assert.match(j.notes.join(' '), /billed as this PO line/);
+  assert.equal(run(inv(parts, 100), two, { COMPONENT_RULE: 'false' }).reason.code, 'LINE_UNMATCHED', 'without the component rule only kit-named lines take parts');
+  // a component priced so that its product goes over the PO price → review with the reason
+  const dear = run(inv([parts[0], { ...parts[1], unit_price: 40 }, parts[2], parts[3]], 100), two);
+  assert.equal(dear.ok, false); assert.equal(dear.reason.code, 'LINE_UNMATCHED');
+  // parts that share no word with any PO line and no kit-named line → not matched
+  assert.equal(run(inv([{ mpn: 'X1', d: 'BASE', quantity: 1, unit_price: 80 }, { mpn: 'X2', d: 'HARDENER', quantity: 1, unit_price: 18 }]), { line_items: [plain('z', 'Floor Coating 6L', 1, 98.4)] }).reason.code, 'LINE_UNMATCHED');
+  // a single unpriced-looking leftover is never a two-pack: one part is not enough
+  assert.equal(run(inv([{ mpn: 'PU-BASE-5L', d: 'PU TOPCOAT BASE 5L', quantity: 1, unit_price: 98 }]), { line_items: [plain('c', 'Polyurethane Topcoat: 6L', 1, 120)] }).reason.code, 'LINE_UNMATCHED');
 });

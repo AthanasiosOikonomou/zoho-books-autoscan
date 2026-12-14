@@ -89,7 +89,7 @@ stateDiagram-v2
     [*] --> PROCESSING: claimed by a run
     PROCESSING --> BILLED: bill created, PDF attached, inbox file deleted
     PROCESSING --> CREDITED: vendor credit created
-    PROCESSING --> DUPLICATE: same supplier invoice number already billed
+    PROCESSING --> DUPLICATE: same supplier invoice number already billed (same total → copy removed from the inbox)
     PROCESSING --> WOULD_BILL: matched, dry-run
     PROCESSING --> WOULD_CREDIT: credit note, dry-run
     PROCESSING --> BILLED_NO_ATTACH: bill created, attachment not confirmed
