@@ -24,6 +24,23 @@ const { resolvePurchaseOrder } = require('./resolvePo');
  * A line matches a PO line by MPN against the PO line's sku / name / description (case-insensitive);
  * unmatched lines fall back to the account of the PO's first line so the credit still posts.
  */
+const round2 = (n) => Math.round(n * 100) / 100;
+const round4 = (n) => Math.round(n * 10000) / 10000;
+
+/**
+ * The unit price of a credit-note line. As for invoice lines (lines.js), the line total is what is credited: a printed
+ * price that does not multiply up to it is quoted per another measure (per litre, per 100, before a discount) or is
+ * missing, and the unit price comes from the line total. Same tolerance as invoice lines.
+ */
+function creditLineRate(l, qty) {
+  const printed = Math.abs(Number(l.unit_price));
+  const total = Math.abs(Number(l.line_total));
+  const hasPrinted = Number.isFinite(printed) && printed > 0;
+  const hasTotal = Number.isFinite(total) && total >= 0.01;
+  if (hasTotal && (!hasPrinted || Math.abs(round2(printed * qty) - total) > Math.max(0.02, 0.005 * qty))) return round4(total / qty);
+  return hasPrinted ? printed : null;
+}
+
 function buildCreditLines({ extraction, po }) {
   const poLines = (po && po.line_items) || [];
   const key = (s) => String(s || '').trim().toLowerCase();
@@ -37,7 +54,7 @@ function buildCreditLines({ extraction, po }) {
   const out = [];
   for (const l of extraction.line_items || []) {
     const qty = Math.abs(Number(l.quantity)) || 1;
-    const rate = Math.abs(Number(l.unit_price)) || (Number.isFinite(Number(l.line_total)) ? Math.abs(Number(l.line_total)) / qty : null);
+    const rate = creditLineRate(l, qty);
     if (rate === null) continue;
     const hit = findPoLine(l.mpn);
     const li = { quantity: qty, rate, description: l.description || (hit && hit.name) || 'Credit' };
@@ -213,4 +230,4 @@ async function processCreditNote(h) {
   return finish(STATUS.CREDITED, null, { credit_id: credit.vendor_credit_id, credit_number: credit.vendor_credit_number || num });
 }
 
-module.exports = { processCreditNote, buildCreditLines, buildVendorCreditPayload };
+module.exports = { processCreditNote, buildCreditLines, buildVendorCreditPayload, creditLineRate };

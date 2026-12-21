@@ -145,6 +145,7 @@ When the existing bill carries **the same total** (within the £1 tolerance) —
 | It is applied to the bill it refers to when that bill can be identified — by the invoice number printed on the note, or because the PO has exactly one bill. | That is how finance would allocate it. |
 | Otherwise it is created against the PO only, and the report says the credit note is not linked to any bill. | Someone has to allocate it by hand, and must be told. |
 | If Books prices the credited lines differently from the printed total, the draft is removed and the document goes to review. | A wrong credit is worse than none. |
+| A credited line's unit price comes from its line total when the printed price does not multiply up to it (per litre, per 100, before a discount) — the same rule as invoice lines. | Suppliers that price per litre print the litre price on credit notes too; using it credited a fifth of a 5 L tin. |
 | The same credit note number twice is a duplicate. | Same reasoning as for invoices. |
 
 Code: `src/pipeline/creditNote.js`.

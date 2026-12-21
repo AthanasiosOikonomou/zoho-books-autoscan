@@ -490,3 +490,28 @@ test('profiles: Development uses the plain variables; Production uses PROD_ over
   assert.throws(() => assertRuntimeConfig(loadConfig({ ...env, PROD_BOOKS_ORG_ID: '111' }, { environment: 'Production' })), /sandbox organisation/);
   assert.throws(() => assertRuntimeConfig(loadConfig({ ...env, PROD_SCAN_SINCE: '17/11/2026' }, { environment: 'Production' })), /PROD_SCAN_SINCE must be an ISO date/);
 });
+
+test('credit note lines: the unit price comes from the line total when the printed price is per another measure', () => {
+  const { buildCreditLines, creditLineRate } = require('../src/pipeline/creditNote');
+  // printed per litre: 5 L tin at 12.88/L, line total 64.40 → 64.40 per tin
+  assert.equal(creditLineRate({ quantity: 1, unit_price: 12.88, line_total: 64.40 }, 1), 64.40);
+  // 20 L tins, 2 × (16.14/L × 20) = 645.60 → 322.80 per tin
+  assert.equal(creditLineRate({ quantity: 2, unit_price: 16.14, line_total: 645.60 }, 2), 322.80);
+  // a price that multiplies up is kept as printed (penny rounding tolerated)
+  assert.equal(creditLineRate({ quantity: 3, unit_price: 10, line_total: 30 }, 3), 10);
+  assert.equal(creditLineRate({ quantity: 3, unit_price: 3.333, line_total: 10 }, 3), 3.333);
+  // no printed price → from the line total; no line total → the printed price; neither → no line
+  assert.equal(creditLineRate({ quantity: 4, line_total: 20 }, 4), 5);
+  assert.equal(creditLineRate({ quantity: 2, unit_price: 7.5 }, 2), 7.5);
+  assert.equal(creditLineRate({ quantity: 1 }, 1), null);
+  // negative amounts on a credit note are read as positive
+  assert.equal(creditLineRate({ quantity: 1, unit_price: -12.88, line_total: -64.40 }, 1), 64.40);
+
+  const po = { purchaseorder_number: 'PO-00123', line_items: [{ item_id: 'i1', sku: 'TIN-5L', name: 'Coating 5L', account_id: 'a1', tax_id: 't1' }] };
+  const lines = buildCreditLines({ po, extraction: { line_items: [
+    { mpn: 'TIN-5L', description: 'Coating 5 L', quantity: 1, unit_price: 12.88, line_total: 64.40 },
+    { mpn: 'OTHER-20L', description: 'Other 20 L', quantity: 2, unit_price: 16.14, line_total: 645.60 },
+  ], totals: {} } });
+  assert.deepEqual(lines.map((l) => [l.quantity, l.rate]), [[1, 64.40], [2, 322.80]]);
+  assert.equal(lines.reduce((s, l) => s + l.quantity * l.rate, 0), 710.00, 'the credit adds up to the printed net');
+});
