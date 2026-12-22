@@ -159,7 +159,7 @@ function remainingQty(line) {
  * @param {object} p.extraction           Claude output (line_items, totals, charges)
  * @param {object} p.po                   Books PO (line_items)
  * @param {Map}    p.items                item_id → Books item (optional, for MPN/SKU)
- * @param {object} p.vendorRule           { rule: 'Zero'|'Fixed'|'Ignore', tolerance }
+ * @param {object} p.vendorRule           { rule: 'Zero'|'Fixed'|'Ignore', tolerance, priceRule: 'standard'|'below'|'any' }
  * @param {object} p.config               config.matching
  */
 function matchLines({ extraction, po, items = new Map(), vendorRule = { rule: 'Zero', tolerance: 0 }, config }) {
@@ -185,6 +185,8 @@ function matchLines({ extraction, po, items = new Map(), vendorRule = { rule: 'Z
     groupVariants: config.lineGroupVariants ?? true, // several colour lines may add up on one PO line
     supplierAliasLabel: config.supplierAliasLabel ?? 'Supplier Codes',
   };
+  // vendor Price Rule: 'standard' (global policy) | 'below' (any lower price accepted) | 'any' (any difference accepted)
+  const priceRule = ['below', 'any'].includes(vendorRule.priceRule) ? vendorRule.priceRule : 'standard';
   const notes = [];
   const problems = []; // { code, text }
   const inPriceBand = (rate, poRate, guard) => { if (!(poRate > 0) || !Number.isFinite(rate)) return false; const d = round2(rate - poRate); const b = priceBand(poRate, cfg, guard); return d <= b.up + 1e-9 && -d <= b.down + 1e-9; };
@@ -447,9 +449,19 @@ function matchLines({ extraction, po, items = new Map(), vendorRule = { rule: 'Z
       const guard = pack ? Math.max(cfg.priceAbs, pack.rounding) : (p.guard || cfg.priceAbs);
       const { down: tolDown, up: tolUp } = priceBand(poRate, cfg, guard);
       const incl = surFactor !== 1 ? ` incl. the ${surPct} surcharge` : '';
-      if (d > tolUp) {
+      // The vendor's Price Rule (vendorRules.js) widens the policy only for a line matched on a supplier code (exact or
+      // base code): the line is unquestionably this product, so only the price is in question. Lines matched by value,
+      // kits and components keep the global policy — there the price is part of what identifies the line.
+      const byCode = !!p.via && p.via !== 'value' && p.via !== 'kit';
+      const pr = byCode ? priceRule : 'standard';
+      const ruleName = pr === 'any' ? 'Accept Any Price Difference' : 'Accept Below PO Price';
+      if (d > tolUp && pr === 'any') {
+        priceNote = `${label}: invoiced at ${price(rate)}${incl} vs PO ${poRate.toFixed(2)} (${pct}, billed at the invoice price — supplier Price Rule "${ruleName}")`;
+      } else if (d > tolUp) {
         priceOk = false;
         problems.push({ code: 'PRICE_MISMATCH', text: `${label}: unit price ${price(rate)}${incl} vs PO ${poRate.toFixed(2)} (${pct}; ${cfg.pricePctUp > 0 ? `allowed up to +${cfg.pricePctUp}%` : 'price increases always go to review'})` });
+      } else if (-d > tolDown && (pr === 'below' || pr === 'any')) {
+        priceNote = `${label}: invoiced at ${price(rate)}${incl} vs PO ${poRate.toFixed(2)} (${pct}, billed at the invoice price — supplier Price Rule "${ruleName}")`;
       } else if (-d > tolDown) {
         priceOk = false;
         problems.push({ code: 'PRICE_MISMATCH', text: `${label}: unit price ${price(rate)}${incl} vs PO ${poRate.toFixed(2)} (${pct}; allowed down to -${cfg.pricePctDown}%)` });

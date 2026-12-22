@@ -52,6 +52,8 @@ Enabled with `PHASE2_ENABLED` [false]. All lines must pass, or the whole documen
 | A line invoiced **above** the PO price goes to review, however small the increase. `LINE_PRICE_TOLERANCE_UP_PCT` [0] | Price increases must be seen and accepted by a person. | `lines.js` → `PRICE_MISMATCH` |
 | A line more than the tolerance below the PO price also goes to review. | A large drop is more likely a wrong item or unit than a discount. | `lines.js` → `PRICE_MISMATCH` |
 | A penny of rounding in either direction is ignored. `LINE_PRICE_TOLERANCE_ABS` [0.01] | Unit prices are rounded differently by each system. | `lines.js` |
+| Finance can widen the policy **per supplier** with the vendor dropdown **Price Rule**: *Standard (up to 5% below PO)* (the default — the rows above), *Accept Below PO Price* (any price below the PO is billed at the invoice price) or *Accept Any Price Difference* (any price, below or above, is billed at the invoice price). The report notes every line billed under the rule. `PRICE_RULE_LABEL` [Price Rule] | Some suppliers invoice volume discounts that the PO prices never show, and finance decides which suppliers it trusts. A supplier's own price is still never applied silently. | `vendorPriceRule()` in `vendorRules.js`, `lines.js` |
+| The Price Rule applies only to lines matched on a supplier code (exact or base code). Lines matched by value, kits and components keep the standard policy. | Under a code match the product is certain and only the price is in question; for a value match the price is part of what identifies the line, so widening it could bill a different product. | `lines.js` |
 
 ## 6. Carriage
 

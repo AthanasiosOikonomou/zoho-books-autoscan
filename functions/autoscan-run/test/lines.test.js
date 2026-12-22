@@ -3,7 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { matchLines, normCode, poLineKeys, remainingQty, packUnits, splitCharges, isProductSurcharge, shareWord } = require('../src/pipeline/lines');
-const { vendorCarriageRule } = require('../src/pipeline/vendorRules');
+const { vendorCarriageRule, vendorPriceRule } = require('../src/pipeline/vendorRules');
 const { loadConfig } = require('../src/config');
 
 const cfg = (over = {}) => loadConfig({ PHASE2_ENABLED: 'true', ...over }).matching;
@@ -454,4 +454,41 @@ test('components: base + hardener priced separately are billed as the two-pack P
   assert.equal(run(inv([{ mpn: 'X1', d: 'BASE', quantity: 1, unit_price: 80 }, { mpn: 'X2', d: 'HARDENER', quantity: 1, unit_price: 18 }]), { line_items: [plain('z', 'Floor Coating 6L', 1, 98.4)] }).reason.code, 'LINE_UNMATCHED');
   // a single unpriced-looking leftover is never a two-pack: one part is not enough
   assert.equal(run(inv([{ mpn: 'PU-BASE-5L', d: 'PU TOPCOAT BASE 5L', quantity: 1, unit_price: 98 }]), { line_items: [plain('c', 'Polyurethane Topcoat: 6L', 1, 120)] }).reason.code, 'LINE_UNMATCHED');
+});
+
+test('vendor Price Rule: the dropdown read by label; any lower price (Accept Below) or any difference (Accept Any) billed at the invoice price for lines matched on a code; value matches keep the global policy', () => {
+  // reading the field (sandbox and production shapes, wording-tolerant, default standard)
+  assert.equal(vendorPriceRule({ custom_fields: [{ label: 'Price Rule', value: 'Accept Below PO Price' }] }), 'below');
+  assert.equal(vendorPriceRule({ custom_fields: [{ label: 'Price Rule', value: 'Accept Any Price Difference' }] }), 'any');
+  assert.equal(vendorPriceRule({ custom_fields: [{ label: 'Price Rule', value: 'Standard (up to 5% below PO)' }] }), 'standard');
+  assert.equal(vendorPriceRule({ cf__sb_20000000001_price_rule: 'accept below po price' }), 'below');
+  assert.equal(vendorPriceRule({ custom_fields: [] }), 'standard');
+
+  const po = { line_items: [poLine('a', 'MB7260031E1', 6, 29.16)] };
+  const low = inv([{ mpn: 'MB7260031E1', quantity: 6, unit_price: 20.00 }]); // −31.4%
+  const high = inv([{ mpn: 'MB7260031E1', quantity: 6, unit_price: 31.50 }]); // +8.0%
+  const run = (extraction, priceRule) => matchLines({ extraction, po, vendorRule: { ...ZERO, priceRule }, config: cfg() });
+
+  // Standard (and no rule at all) = the global policy
+  assert.equal(run(low, 'standard').reason.code, 'PRICE_MISMATCH');
+  assert.equal(run(low, undefined).reason.code, 'PRICE_MISMATCH');
+  assert.equal(run(high, 'standard').reason.code, 'PRICE_MISMATCH');
+  // Accept Below: any lower price billed at the invoice price, with a note naming the rule; increases still to review
+  const b = run(low, 'below');
+  assert.equal(b.ok, true, JSON.stringify(b.problems)); assert.equal(b.rates.a, 20);
+  assert.match(b.notes.join(' | '), /-31\.4%, billed at the invoice price — supplier Price Rule "Accept Below PO Price"/);
+  const bh = run(high, 'below');
+  assert.equal(bh.ok, false); assert.equal(bh.reason.code, 'PRICE_MISMATCH'); assert.match(bh.reason.text, /price increases always go to review/);
+  // Accept Any: both directions billed at the invoice price
+  const al = run(low, 'any'); assert.equal(al.ok, true); assert.equal(al.rates.a, 20);
+  const ah = run(high, 'any'); assert.equal(ah.ok, true); assert.equal(ah.rates.a, 31.5);
+  assert.match(ah.notes.join(' | '), /\+8\.0%, billed at the invoice price — supplier Price Rule "Accept Any Price Difference"/);
+  // the expected bill total follows the invoice
+  assert.equal(ah.expected.gross, r2(6 * 31.5 * 1.2));
+
+  // a line matched by VALUE (no supplier code on the PO item) keeps the global policy, even under Accept Any
+  const poNoCode = { line_items: [poLine('v', null, 1, 47.15, { name: 'Flame Retardant Topcoat 2.5L Eggshell' })] };
+  const egg = inv([{ mpn: 'EGG 2.5 SP', d: 'FLAME RETARDANT EGGSHELL 2.5LTR', quantity: 1, unit_price: 41.00 }]); // −13%
+  const v = matchLines({ extraction: egg, po: poNoCode, vendorRule: { ...ZERO, priceRule: 'any' }, config: cfg() });
+  assert.equal(v.ok, false);
 });

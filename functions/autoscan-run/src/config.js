@@ -106,6 +106,7 @@ function loadConfig(rawEnv = process.env, { environment } = {}) {
       carriageItemId: env.CARRIAGE_ITEM_ID || '',
       carriageAccountId: env.CARRIAGE_ACCOUNT_ID || '',
       carriageRuleLabel: env.CARRIAGE_RULE_LABEL || 'Carriage Rule', // vendor custom fields
+      priceRuleLabel: env.PRICE_RULE_LABEL || 'Price Rule', // vendor dropdown: Standard / Accept Below PO Price / Accept Any Price Difference
       carriageToleranceLabel: env.CARRIAGE_TOLERANCE_LABEL || 'Carriage Tolerance',
       defaultCarriageRule: env.DEFAULT_CARRIAGE_RULE || 'Zero',
       // Carriage policy. Carriage invoiced at or below the PO's carriage is accepted under every vendor rule

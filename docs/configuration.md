@@ -56,6 +56,7 @@ Every behaviour that can be tuned is an environment variable, read in one place:
 | `LINE_PRICE_TOLERANCE_ABS` | `0.01` | Rounding guard in both directions. |
 | `SUPPLIER_REF_LABEL` | `Supplier Reference` | Label of the item custom field holding the supplier's code. |
 | `CARRIAGE_RULE_LABEL` | `Carriage Rule` | Label of the vendor custom field holding Zero / Fixed / Ignore. |
+| `PRICE_RULE_LABEL` | `Price Rule` | Label of the vendor dropdown holding *Standard (up to 5% below PO)* / *Accept Below PO Price* / *Accept Any Price Difference*. Read by words: "any" → any difference, "accept" + "below" → below only, anything else or empty → standard. |
 | `CARRIAGE_TOLERANCE_LABEL` | `Carriage Tolerance` | Label of the vendor custom field holding the amount used by Fixed. |
 | `DEFAULT_CARRIAGE_RULE` | `Zero` | Rule for a vendor with nothing set. |
 | `CARRIAGE_ITEM_ID` | empty | Item used for invoiced carriage when the PO has no carriage line and the organisation has one carriage item for all suppliers. **Never inherited.** |

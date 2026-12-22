@@ -34,20 +34,38 @@ function vendorCarriageRule(contact, { ruleLabel = 'Carriage Rule', toleranceLab
   return { rule, tolerance: Number.isFinite(tol) && tol >= 0 ? tol : 0, source: raw ? 'vendor' : 'default' };
 }
 
-/** Fetch-once-per-run wrapper: ctx.vendorRules caches by vendor id. */
+/**
+ * Per-vendor price handling, a dropdown custom field on the Vendor maintained by finance (found by LABEL, like the
+ * carriage fields):
+ *   "Price Rule"  Standard (up to 5% below PO)  → 'standard' — the global policy: below the PO up to
+ *                                                  LINE_PRICE_TOLERANCE_PCT, any increase to review (the default)
+ *                 Accept Below PO Price         → 'below'    — any price below the PO is billed at the invoice price
+ *                 Accept Any Price Difference   → 'any'      — any price, below or above, is billed at the invoice price
+ * Matched on words so the exact wording of the options may change: "any" → any, "accept" + "below" → below,
+ * anything else (including empty) → standard. Applies only to lines matched on a supplier code (lines.js).
+ */
+function vendorPriceRule(contact, { priceRuleLabel = 'Price Rule' } = {}) {
+  const raw = customFieldByLabel(contact, priceRuleLabel);
+  const v = raw ? String(raw).trim().toLowerCase() : '';
+  if (/\bany\b/.test(v)) return 'any';
+  if (/\baccept\b/.test(v) && /\bbelow\b/.test(v)) return 'below';
+  return 'standard';
+}
+
+/** Fetch-once-per-run wrapper: ctx.vendorRules caches by vendor id. Carriage rule + price rule. */
 async function getVendorRule(ctx, books, vendorId, opts) {
   const cache = ctx.vendorRules || (ctx.vendorRules = new Map());
   if (cache.has(vendorId)) return cache.get(vendorId);
   let rule;
   try {
     const contact = await books.getContact(vendorId);
-    rule = vendorCarriageRule(contact, opts);
+    rule = { ...vendorCarriageRule(contact, opts), priceRule: vendorPriceRule(contact, opts) };
   } catch (err) {
     ctx.logger && ctx.logger.warn('vendor.rule_fetch_failed', { vendor_id: vendorId, error: err });
-    rule = { rule: (opts && opts.defaultRule) || 'Zero', tolerance: 0, source: 'default' };
+    rule = { rule: (opts && opts.defaultRule) || 'Zero', tolerance: 0, source: 'default', priceRule: 'standard' };
   }
   cache.set(vendorId, rule);
   return rule;
 }
 
-module.exports = { vendorCarriageRule, customFieldByLabel, getVendorRule };
+module.exports = { vendorCarriageRule, vendorPriceRule, customFieldByLabel, getVendorRule };

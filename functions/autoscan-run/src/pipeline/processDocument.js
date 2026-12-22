@@ -182,7 +182,7 @@ async function processDocument(ctx, doc, prior) {
     //    Phase 1 (or Phase 2 fallback when the PO lines carry no codes): invoice total vs PO total / remaining.
     let lineMatch = null;
     if (config.matching.phase2Enabled) {
-      const vendorRule = await getVendorRule(ctx, books, po.vendor_id, { ruleLabel: config.matching.carriageRuleLabel, toleranceLabel: config.matching.carriageToleranceLabel, defaultRule: config.matching.defaultCarriageRule });
+      const vendorRule = await getVendorRule(ctx, books, po.vendor_id, { ruleLabel: config.matching.carriageRuleLabel, toleranceLabel: config.matching.carriageToleranceLabel, defaultRule: config.matching.defaultCarriageRule, priceRuleLabel: config.matching.priceRuleLabel });
       const items = await itemsForPo(ctx, books, po, config.matching, logger);
       lineMatch = matchLines({ extraction, po, items, vendorRule, config: config.matching });
       result.lines = { matched: lineMatch.matched, problems: lineMatch.problems, carriage: lineMatch.carriage, expected: lineMatch.expected, partial: lineMatch.partial, fallback: lineMatch.fallback || null };
