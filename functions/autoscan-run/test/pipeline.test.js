@@ -477,3 +477,148 @@ test('SCAN_SINCE: inbox documents created before the date are never read, record
   const r2 = await runAutoscan({ config: cfg({ DRY_RUN: 'false' }), books: fakeBooks({ docs: [docs[0]], pos }).api, extractor: fakeExtractor({ old1: { po_reference: 'PO-00001', gross: 120 } }), store: new JsonFileStore(), mailer: mailer(), logger });
   assert.equal(r2.billed, 1, 'without SCAN_SINCE every document is eligible');
 });
+
+const quietLogger = createLogger({ level: 'error', sink: { log() {}, info() {}, warn() {}, error() {}, debug() {} } });
+const T0 = new Date('2026-11-03T08:00:00Z');
+const LATER = new Date(T0.getTime() + 13 * 3600000); // past RETRY_AFTER_HOURS (12) in cfg()
+const heldPo = () => ({ purchaseorder_id: 'po-held', purchaseorder_number: 'PO-H1001', vendor_id: 'v1', vendor_name: 'Vendor', total: 50, payment_terms: 30, line_items: [{ purchaseorder_item_id: 'z', item_id: 'i', name: 'C', account_id: 'a', quantity: 1, rate: 50 }] });
+
+/** An open row for a document that is no longer in the inbox; older than every real row, so it comes first in the retry query. */
+async function staleRow(store, id, over = {}) {
+  return store.upsert({ document_id: id, file_name: `${id}.pdf`, status: STATUS.EXCEPTION, reason_code: 'PO_NOT_FOUND', attempts: 1, first_seen: '2026-10-01T08:00:00.000Z', last_attempt: '2026-10-01T08:00:00.000Z', ...over });
+}
+
+/** A first run at T0 holds document 'real' (its PO does not exist yet), then `staleCount` stale rows are added; `run2` is the run 13 hours later. */
+async function heldDocument({ staleCount, dryRun = false, scan, poVisible = true } = {}) {
+  const docs = [{ document_id: 'real', file_name: 'real.pdf', transactions: [] }];
+  const books = fakeBooks({ docs, pos: [] });
+  const ex = fakeExtractor({ real: { po_reference: 'PO-H1001', gross: 50 } });
+  const store = new JsonFileStore(); const m = mailer();
+  const config = cfg({ DRY_RUN: dryRun ? 'true' : 'false', MAX_RETRY_PER_RUN: '20' });
+  const r1 = await runAutoscan({ config, books: books.api, extractor: ex, store, mailer: m, logger: quietLogger, now: () => T0 });
+  assert.equal(r1.results[0].reason_code, 'PO_NOT_FOUND');
+  for (let i = 0; i < staleCount; i++) await staleRow(store, `gone${String(i).padStart(2, '0')}`);
+  const second = fakeBooks({ docs, pos: poVisible ? [heldPo()] : [] });
+  if (scan) second.api.listAllInboxDocuments = scan;
+  const run2 = (at = LATER) => runAutoscan({ config, books: second.api, extractor: ex, store, mailer: m, logger: quietLogger, now: () => at });
+  return { store, books: second, ex, run2, mailer: m, config };
+}
+
+test('stale rows: 25 rows of documents no longer in the inbox do not block the retry of a held document', async () => {
+  const { run2, ex } = await heldDocument({ staleCount: 25 });
+  const r = await run2();
+  assert.equal(r.retried, 1); assert.equal(r.billed, 1); assert.equal(ex.seen.length, 1, 'no new reading');
+});
+
+test('stale rows: 20 rows (the retry limit) do not block the retry of a held document', async () => {
+  const { run2 } = await heldDocument({ staleCount: 20 });
+  assert.equal((await run2()).billed, 1);
+});
+
+test('stale rows: 19 rows do not block the retry of a held document', async () => {
+  const { run2 } = await heldDocument({ staleCount: 19 });
+  assert.equal((await run2()).billed, 1);
+});
+
+test('stale rows: closed as LEFT_INBOX and no longer open; the held document in the inbox stays open', async () => {
+  const { store, run2 } = await heldDocument({ staleCount: 3, poVisible: false });
+  const r = await run2();
+  assert.equal(r.retried, 1);
+  const rows = await store.getByDocumentIds(['gone00', 'gone01', 'gone02', 'real']);
+  for (const id of ['gone00', 'gone01', 'gone02']) { assert.equal(rows.get(id).status, 'CLOSED', id); assert.equal(rows.get(id).reason_code, 'LEFT_INBOX', id); }
+  assert.equal(rows.get('real').status, STATUS.EXCEPTION);
+  assert.deepEqual((await store.listOpenExceptions()).map((x) => x.document_id), ['real']);
+});
+
+test('stale rows: a held document that is still in the inbox is not closed', async () => {
+  const { store } = await heldDocument({ staleCount: 0 });
+  const books = fakeBooks({ docs: [{ document_id: 'real', file_name: 'real.pdf', transactions: [] }], pos: [] });
+  const ex = fakeExtractor({ real: { po_reference: 'PO-H1001', gross: 50 } });
+  const r = await runAutoscan({ config: cfg({ DRY_RUN: 'false' }), books: books.api, extractor: ex, store, mailer: mailer(), logger: quietLogger, now: () => LATER });
+  assert.equal(r.exceptions, 1);
+  assert.equal((await store.getByDocumentIds(['real'])).get('real').status, STATUS.EXCEPTION);
+});
+
+test('stale rows: a document listed with a transaction counts as left the inbox', async () => {
+  const { store, books, run2 } = await heldDocument({ staleCount: 0 });
+  books.state.docs = [{ document_id: 'real', file_name: 'real.pdf', transactions: [{ transaction_id: 'bill-by-hand' }] }];
+  await run2();
+  const row = (await store.getByDocumentIds(['real'])).get('real');
+  assert.equal(row.status, 'CLOSED'); assert.equal(row.reason_code, 'LEFT_INBOX');
+});
+
+test('stale rows: nothing is closed when the inbox scan fails', async () => {
+  const { store, run2 } = await heldDocument({ staleCount: 5, scan: async () => { throw new Error('Books is down'); } });
+  assert.equal((await run2()).status, 'FAILED');
+  for (const [id, row] of await store.getByDocumentIds(['gone00', 'gone04', 'real'])) assert.equal(row.status, STATUS.EXCEPTION, id);
+});
+
+test('stale rows: nothing is closed when the scan returns no documents', async () => {
+  const { store, run2 } = await heldDocument({ staleCount: 5, scan: async () => [] });
+  await run2();
+  for (const [id, row] of await store.getByDocumentIds(['gone00', 'gone04', 'real'])) assert.equal(row.status, STATUS.EXCEPTION, id);
+});
+
+test('stale rows: a PROCESSING row with a fresh claim is not closed', async () => {
+  const { store, run2 } = await heldDocument({ staleCount: 2 });
+  await staleRow(store, 'busy', { status: STATUS.PROCESSING, reason_code: null, last_attempt: LATER.toISOString() });
+  await run2();
+  assert.equal((await store.getByDocumentIds(['busy'])).get('busy').status, STATUS.PROCESSING);
+});
+
+test('stale rows: closed in dry-run too; no bill is created and no inbox file deleted', async () => {
+  const { store, books, run2 } = await heldDocument({ staleCount: 3, dryRun: true });
+  await run2();
+  assert.equal((await store.getByDocumentIds(['gone00'])).get('gone00').status, 'CLOSED');
+  assert.deepEqual(books.state.created, []); assert.deepEqual(books.state.deleted, []);
+});
+
+test('stale rows: a closed row is re-checked when its document is in the inbox again, without a new reading', async () => {
+  const { store, books, ex, run2 } = await heldDocument({ staleCount: 0 });
+  const real = books.state.docs;
+  books.state.docs = [{ document_id: 'other', file_name: 'other.pdf', transactions: [] }]; // one scan misses the document
+  await run2(new Date(T0.getTime() + 3600000));
+  assert.equal((await store.getByDocumentIds(['real'])).get('real').status, 'CLOSED');
+  books.state.docs = [...real, ...books.state.docs];
+  const r = await run2();
+  assert.equal(r.billed, 1); assert.equal(ex.seen.filter((id) => id === 'real').length, 1, 'no new reading');
+  assert.equal((await store.getByDocumentIds(['real'])).get('real').status, STATUS.BILLED);
+});
+
+test('stale rows: DUPLICATE rows under a re-check stamp and dead PROCESSING rows do not use up the retry limit', async () => {
+  for (const over of [{ status: STATUS.DUPLICATE, reason_code: 'DUPLICATE' }, { status: STATUS.PROCESSING, reason_code: null }]) {
+    const { store, run2, config } = await heldDocument({ staleCount: 0 });
+    config.run.recheckHeldBefore = '2026-10-15T00:00:00Z';
+    for (let i = 0; i < 25; i++) await staleRow(store, `gone${i}`, over);
+    assert.equal((await run2()).billed, 1, over.status);
+  }
+});
+
+test('MAX_RETRY_PER_RUN still caps the retries of documents that are in the inbox', async () => {
+  const { store, books, run2, config } = await heldDocument({ staleCount: 5 });
+  config.run.maxRetryPerRun = 2;
+  for (const id of ['h1', 'h2', 'h3']) { await staleRow(store, id); books.state.docs.push({ document_id: id, file_name: `${id}.pdf`, transactions: [] }); }
+  assert.equal((await run2()).retried, 2);
+});
+
+test('stale rows: a row that cannot be closed does not stop the run', async () => {
+  const { store, run2 } = await heldDocument({ staleCount: 2 });
+  const upsert = store.upsert.bind(store);
+  store.upsert = async (r) => { if (r.document_id === 'gone00') throw new Error('row update refused'); return upsert(r); };
+  const r = await run2();
+  assert.equal(r.status, 'DONE'); assert.equal(r.billed, 1);
+  const rows = await store.getByDocumentIds(['gone00', 'gone01']);
+  assert.equal(rows.get('gone00').status, STATUS.EXCEPTION); assert.equal(rows.get('gone01').status, 'CLOSED');
+});
+
+test('daily report: rows of documents that left the inbox are not listed under needs attention', async () => {
+  const { run2, mailer: m, config } = await heldDocument({ staleCount: 3, poVisible: false });
+  config.report.dailyHour = 0; config.report.perRun = false;
+  await run2();
+  const digests = m.sent.filter((x) => /daily/.test(x.subject));
+  assert.equal(digests.length, 1);
+  const d = digests[0];
+  assert.equal(d.counts.attention, 1); assert.match(d.subject, /1 need attention/);
+  assert.ok(d.text.includes('real.pdf'));
+  for (const id of ['gone00', 'gone01', 'gone02']) { assert.ok(!d.text.includes(`${id}.pdf`), `${id} in text`); assert.ok(!d.html.includes(`${id}.pdf`), `${id} in html`); }
+});

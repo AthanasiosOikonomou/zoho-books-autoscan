@@ -123,9 +123,12 @@ function createBooksClient({ config, tokenProvider, logger, fetchImpl = fetch, s
     for (;;) {
       const { documents, pageContext } = await listInboxDocuments({ page });
       all.push(...documents);
-      if (!pageContext.has_more_page || documents.length === 0) break;
+      // a list that cannot be shown to be complete is an error, never a shorter inbox
+      if (pageContext.has_more_page && documents.length === 0) throw incompleteScan(`page ${page} is empty but Books reports more pages`);
+      if (pageContext.has_more_page === undefined && documents.length >= config.inboxPageSize) throw incompleteScan(`page ${page} is full and Books sent no page_context`);
+      if (!pageContext.has_more_page) break;
       page += 1;
-      if (page > 200) break; // safety: 40k docs
+      if (page > 200) throw incompleteScan('more than 200 pages'); // safety: 40k docs
     }
     return all;
   }
@@ -258,6 +261,10 @@ function createBooksClient({ config, tokenProvider, logger, fetchImpl = fetch, s
     getItem,
     listOrganizations,
   };
+}
+
+function incompleteScan(why) {
+  return new BooksError(`Inbox scan incomplete: ${why}`, { code: 'BOOKS_SCAN_INCOMPLETE', path: '/documents' });
 }
 
 function isDailyLimit(status, text) {

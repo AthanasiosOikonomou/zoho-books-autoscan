@@ -54,7 +54,7 @@ Console → the project → Development → **Data Store → New Table**. Column
 | file_name | Text, max 255 | |
 | mime | Text, max 50 | |
 | pages | Integer | |
-| status | Text, max 30 | PROCESSING / BILLED / BILLED_NO_ATTACH / EXCEPTION / DUPLICATE / WOULD_BILL / CREDITED / WOULD_CREDIT |
+| status | Text, max 30 | PROCESSING / BILLED / BILLED_NO_ATTACH / EXCEPTION / DUPLICATE / WOULD_BILL / CREDITED / WOULD_CREDIT / CLOSED |
 | reason_code | Text, max 40 | |
 | reason_text | Text, max 1000 | Exception detail; on a billed row (empty reason_code): the billing notes shown in the daily digest |
 | attempts | Integer | |

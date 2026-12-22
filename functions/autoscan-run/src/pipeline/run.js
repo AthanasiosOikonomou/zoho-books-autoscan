@@ -10,6 +10,9 @@ const { mapWithConcurrency } = require('../util/limiter');
 const { newRunId } = require('../util/hash');
 const { buildReport } = require('../report/email');
 
+/** Rows read when looking for retries (the ZCQL maximum); MAX_RETRY_PER_RUN is applied after the inbox filter. */
+const RETRY_SCAN_LIMIT = 300;
+
 /**
  * One AutoScan run:
  *   lock → config → scan inbox → pass A (new) → pass B (retries) → report → close
@@ -42,7 +45,8 @@ async function runAutoscan(deps) {
     const terms = await books.getPaymentTerms();
 
     // 2. scan inbox
-    const inbox = (await books.listAllInboxDocuments()).filter((d) => !(Array.isArray(d.transactions) && d.transactions.length > 0));
+    const scanned = await books.listAllInboxDocuments();
+    const inbox = scanned.filter((d) => !(Array.isArray(d.transactions) && d.transactions.length > 0));
     const ids = inbox.map((d) => String(d.document_id));
     const known = await store.getByDocumentIds(ids);
     const byId = new Map(inbox.map((d) => [String(d.document_id), d]));
@@ -63,15 +67,24 @@ async function runAutoscan(deps) {
       .sort((a, b) => String(a.created_time || '').localeCompare(String(b.created_time || '')))
       .slice(0, config.run.maxNewPerRun);
 
-    const retryRecords = (await store.listRetryCandidates({
+    // rows of documents that left the inbox are closed before the retry limit is applied (D-66)
+    await closeLeftInbox({ store, byId, scannedCount: scanned.length, logger });
+
+    // a closed row whose document is in the inbox again (moved back, its bill deleted, or missed by one scan) is re-checked now
+    const reopened = ids.map((id) => known.get(id)).filter((r) => r && r.status === STATUS.CLOSED);
+    if (reopened.length) logger.info('store.reopened_in_inbox', { count: reopened.length, document_ids: reopened.map((r) => r.document_id).slice(0, 20) });
+
+    // the inbox filter comes before the retry limit: rows whose document is gone must never use up the limit
+    const candidates = (await store.listRetryCandidates({
       olderThan: retryCutoff(startedAt, config.run, logger),
       transientOlderThan: new Date(startedAt.getTime() - (config.run.retryTransientAfterMinutes || 0) * 60000),
       staleOlderThan: new Date(startedAt.getTime() - config.run.lockStaleMinutes * 60000),
       maxAttempts: config.run.maxAttempts,
-      limit: config.run.maxRetryPerRun,
+      limit: RETRY_SCAN_LIMIT,
       recheckBefore: recheckStamp(startedAt, config.run),
       includeDuplicates: !!config.matching.removePostedDuplicates,
     })).filter((r) => byId.has(String(r.document_id))); // must still be in the inbox
+    const retryRecords = [...reopened, ...candidates].slice(0, config.run.maxRetryPerRun);
 
     logger.info('run.scan', { profile: config.profile || 'sandbox', inbox: inbox.length, known: known.size, new: newDocs.length, retry: retryRecords.length, skipped_old: skippedOld, scan_since: config.run.scanSince, recheck_held_before: config.run.recheckHeldBefore, dry_run: config.run.dryRun });
 
@@ -174,6 +187,23 @@ function retryCutoff(startedAt, run, logger) {
     else if (recheck > cutoff) cutoff = recheck;
   }
   return new Date(cutoff);
+}
+
+/** Closes the open rows of documents that are no longer in the inbox (billed by hand, deleted, processed elsewhere). D-66. */
+async function closeLeftInbox({ store, byId, scannedCount, logger }) {
+  const open = await store.listOpenExceptions();
+  const gone = open.filter((r) => !byId.has(String(r.document_id)));
+  if (gone.length === 0) return 0;
+  if (scannedCount === 0) { logger.warn('store.close_skipped_empty_inbox', { open: open.length }); return 0; } // an empty answer is not proof of an empty inbox
+  for (const r of gone) {
+    try {
+      await store.upsert({ document_id: r.document_id, status: STATUS.CLOSED, reason_code: 'LEFT_INBOX', reason_text: 'Left the Books inbox without AutoScan finishing it' });
+      logger.info('store.closed_left_inbox', { document_id: r.document_id, was: r.status, reason: r.reason_code });
+    } catch (err) {
+      logger.warn('store.close_failed', { document_id: r.document_id, error: err }); // housekeeping never stops the billing; the next run tries again
+    }
+  }
+  return gone.length;
 }
 
 function collect(results, pass, items, mode) {

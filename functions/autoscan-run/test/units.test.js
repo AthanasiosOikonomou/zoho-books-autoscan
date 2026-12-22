@@ -12,6 +12,7 @@ const { createRateLimiter, mapWithConcurrency } = require('../src/util/limiter')
 const { buildBillPayload, billAdjustment, paymentTermsFromPo } = require('../src/pipeline/bill');
 const { loadConfig, assertRuntimeConfig } = require('../src/config');
 const { createSmtpMailer, createMailer } = require('../src/report/mailers');
+const { createBooksClient } = require('../src/books/client');
 const { createLogger, describeError, errorMessage } = require('../src/logger');
 const { createExtractor, renderPrompt, loadPrompt } = require('../src/claude/extractor');
 const { JsonFileStore, CatalystStore, wrapStoreError, isTransientStoreError } = require('../src/state/store');
@@ -514,4 +515,38 @@ test('credit note lines: the unit price comes from the line total when the print
   ], totals: {} } });
   assert.deepEqual(lines.map((l) => [l.quantity, l.rate]), [[1, 64.40], [2, 322.80]]);
   assert.equal(lines.reduce((s, l) => s + l.quantity * l.rate, 0), 710.00, 'the credit adds up to the printed net');
+});
+
+/** A Books client whose Documents endpoint answers from `pages` (an object by page number, or a function of it). */
+function pagedClient(pages, inboxPageSize = 2) {
+  const fetchImpl = async (url) => {
+    const body = typeof pages === 'function' ? pages(Number(new URL(url).searchParams.get('page'))) : pages[Number(new URL(url).searchParams.get('page'))];
+    return { status: 200, ok: true, async json() { return body; }, async text() { return ''; } };
+  };
+  return createBooksClient({ config: { dc: 'eu', orgId: 'org', ratePerMin: 6000000, inboxPageSize, maxRetries: 0 }, tokenProvider: { async getAccessToken() { return 't'; }, invalidate() {} }, logger: {}, fetchImpl });
+}
+const doc = (n) => ({ document_id: String(n), file_name: `${n}.pdf` });
+
+test('books client: the inbox scan returns every page', async () => {
+  const client = pagedClient({ 1: { documents: [doc(1), doc(2)], page_context: { has_more_page: true } }, 2: { documents: [doc(3)], page_context: { has_more_page: false } } });
+  assert.deepEqual((await client.listAllInboxDocuments()).map((d) => d.document_id), ['1', '2', '3']);
+});
+
+test('books client: a short page without page_context is the whole inbox', async () => {
+  assert.equal((await pagedClient({ 1: { documents: [doc(1)] } }).listAllInboxDocuments()).length, 1);
+});
+
+test('books client: an inbox scan that cannot be shown to be complete throws instead of returning a partial list', async () => {
+  const incomplete = { code: 'BOOKS_SCAN_INCOMPLETE' };
+  await assert.rejects(pagedClient({ 1: { documents: [], page_context: { has_more_page: true } } }).listAllInboxDocuments(), incomplete, 'empty page while more are reported');
+  await assert.rejects(pagedClient({ 1: { documents: [doc(1), doc(2)] } }).listAllInboxDocuments(), incomplete, 'full page and no page_context');
+  await assert.rejects(pagedClient(() => ({ documents: [doc(1)], page_context: { has_more_page: true } })).listAllInboxDocuments(), incomplete, 'page cap reached');
+});
+
+test('Catalyst store: closing a row updates only its status and reason, by the exact ROWID', async () => {
+  const ROWID = '34567890123456789'; const writes = [];
+  const app = { zcql: () => ({ async executeZCQLQuery() { return [{ document_state: { ROWID, document_id: 'gone' } }]; } }), datastore: () => ({ table: () => ({ async updateRow(r) { writes.push(r); return { ROWID: Number(ROWID) }; }, async insertRow() { throw new Error('must not insert'); } }) }) };
+  const cs = new CatalystStore({ app, logger: { info() {}, warn() {}, error() {}, debug() {} } });
+  await cs.upsert({ document_id: 'gone', status: 'CLOSED', reason_code: 'LEFT_INBOX', reason_text: 'x' });
+  assert.deepEqual(writes, [{ ROWID, document_id: 'gone', status: 'CLOSED', reason_code: 'LEFT_INBOX', reason_text: 'x' }]);
 });

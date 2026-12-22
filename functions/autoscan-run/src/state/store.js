@@ -27,9 +27,10 @@ const STATUS = Object.freeze({
   WOULD_BILL: 'WOULD_BILL', // dry-run only
   CREDITED: 'CREDITED', // supplier credit note → vendor credit created
   WOULD_CREDIT: 'WOULD_CREDIT', // dry-run only
+  CLOSED: 'CLOSED', // the document left the inbox without AutoScan finishing it (reason LEFT_INBOX)
 });
 
-const TERMINAL = new Set([STATUS.BILLED, STATUS.DUPLICATE, STATUS.CREDITED]);
+const TERMINAL = new Set([STATUS.BILLED, STATUS.DUPLICATE, STATUS.CREDITED, STATUS.CLOSED]);
 // WOULD_BILL / WOULD_CREDIT are retry-eligible so the first LIVE run after a dry-run period posts them.
 const RETRYABLE = new Set([STATUS.EXCEPTION, STATUS.BILLED_NO_ATTACH, STATUS.WOULD_BILL, STATUS.WOULD_CREDIT]);
 /** Still waiting for a human or a retry — what the daily report calls "needs attention". */

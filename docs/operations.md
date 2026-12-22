@@ -11,6 +11,10 @@ Logs are in the Catalyst Console under DevOps → Logs → Functions → `autosc
 | `job.profile` | First line of every run. | `profile` is `sandbox` in Development and `production` in Production; `books_org` is the expected organisation; `dry_run` is what you intend. |
 | `run.scan` | The inbox was listed and compared with the state table. | `new` and `retry` are the work for this run; `skipped_old` counts documents older than `SCAN_SINCE`. |
 | `run.done` | The run finished. | `billed`, `exceptions`, `duplicates`, `claude_calls`, `est_cost_usd`; `stopped` is empty unless a cap was hit. |
+| `store.closed_left_inbox` | An open row whose document is no longer in the inbox was closed (`CLOSED` / `LEFT_INBOX`). | One line per row; expected after finance bills or deletes a held document by hand. A long list in one run means a backlog of such rows was cleared. |
+| `store.reopened_in_inbox` | Documents with a `CLOSED` row are in the inbox again and are re-checked on this run. | Rare: a document moved back, its bill deleted, or missed by one scan. |
+| `store.close_failed` | One row could not be closed; the run went on. | Should not repeat for the same document on every run. |
+| `store.close_skipped_empty_inbox` | Open rows exist but the scan returned no documents, so nothing was closed. | Normal when the inbox really is empty; if the inbox is not empty in Books, the Documents call is failing silently — see *Troubleshooting*. |
 | `daily.sent` | The day's digest went out. | Once per day, after `DAILY_REPORT_HOUR`. |
 | `job.finished` | Last line. | `status` is `DONE`. |
 
@@ -33,6 +37,7 @@ A document's **status** says where it stands; an exception also carries a **reas
 | `BILLED_NO_ATTACH` | The bill exists but the attachment was not confirmed. The next run attaches only. | Open |
 | `EXCEPTION` | Could not be processed; see the reason code. | Open |
 | `PROCESSING` | Claimed by a run that is still going — or that died. Retried once the claim is older than `LOCK_STALE_MINUTES`. | Open |
+| `CLOSED` | The document left the Books inbox without AutoScan finishing it: billed or filed by hand, deleted, linked to a transaction, or processed by the old scheduler. Reason `LEFT_INBOX`. It is no longer retried or reported, unless the document is in the inbox again: then the next run re-checks it. | Closed |
 
 ### Reason codes
 
@@ -57,6 +62,7 @@ Every open document is re-evaluated every `RETRY_AFTER_HOURS` (6) up to `MAX_ATT
 | `AI_ERROR` | The reading failed (service error, timeout, or a truncated answer). | Retried automatically. If it persists for one document, see *Troubleshooting*. |
 | `BOOKS_ERROR` | A Books call failed after retries. | Retried automatically. |
 | `ATTACH_FAILED` | The bill exists but the document could not be attached. | Retried automatically as attach-only. |
+| `LEFT_INBOX` | The document left the Books inbox before AutoScan finished it (billed or filed by hand, deleted, linked to a transaction, processed elsewhere). Status `CLOSED`. | Nothing; the row is closed automatically. |
 
 Two notes appear on successful outcomes rather than as exceptions: `NO_MPN` means the PO's lines carry no supplier code and the document was matched on totals instead; and a bill may carry a remark such as "billed below the PO price" or "matched by value — add this code to the item".
 
@@ -68,7 +74,7 @@ The reason codes and the instruction text shown to finance are defined in `funct
 2. Fix the cause **in Books**: the PO, the item's supplier code, or the vendor's carriage rule.
 3. Do nothing else. Within `RETRY_AFTER_HOURS` (on the first run inside the cron's hours) the document is re-checked against the corrected data and billed. No AI call is made for this.
 
-If the document should not be billed at all, bill or file it by hand and remove it from the inbox; it then drops out of the report.
+If the document should not be billed at all, bill or file it by hand and remove it from the inbox. On the next run that scans a non-empty inbox its row is closed (`CLOSED` / `LEFT_INBOX`), and it drops out of the retry queue and out of the daily digest. If the inbox is empty or the scan fails, nothing is closed on that run, so the document can still appear in that day's digest; it clears on a later successful scan.
 
 ## Troubleshooting
 
@@ -77,6 +83,12 @@ If the document should not be billed at all, bill or file it by hand and remove 
 **Cause.** A `run_log` row is still `RUNNING` from a run younger than `LOCK_STALE_MINUTES`, either because a run is in progress or because one died.
 **Fix.** Wait for the window to pass, or set that row's status to `FAILED` in the Data Store.
 **Verify.** The next run logs `run.scan`.
+
+### A document finance already handled still shows under "Needs attention"
+
+**Cause.** Its row is closed only by a run whose scan succeeded and returned at least one document. While the inbox is empty, or when the Books scan fails, the row stays open.
+**Fix.** Nothing, if the inbox is empty or Books had an outage: the next run with a non-empty inbox closes it. Only rows with status `EXCEPTION`, `BILLED_NO_ATTACH`, `WOULD_BILL` or `WOULD_CREDIT` are closed. If the inbox is not empty in Books but `store.close_skipped_empty_inbox` keeps appearing, check the Documents call (`src/books/client.js` is the only place to adapt). A scan that cannot be shown to be complete fails the run with `BOOKS_SCAN_INCOMPLETE` (see the logs); nothing is closed on that run.
+**Verify.** A `store.closed_left_inbox` log line for the document, and its row status `CLOSED` in `document_state`.
 
 ### Documents stay in `PROCESSING`
 
